@@ -37,16 +37,6 @@
 #  define HAPI_TRACE_END(ID) /* */
 #endif
 
-#define cudaChk(code) cudaErrorDie(code, #code, __FILE__, __LINE__)
-inline void cudaErrorDie(cudaError_t retCode, const char* code,
-                                              const char* file, int line) {
-  if (retCode != cudaSuccess) {
-    fprintf(stderr, "Fatal CUDA Error %s at %s:%d.\nReturn value %d from '%s'.",
-        cudaGetErrorString(retCode), file, line, retCode, code);
-    abort();
-  }
-}
-
 __device__ __constant__ EwaldReadOnlyData cachedData[1];
 __device__ __constant__ EwtData ewt[NEWH];  
 
@@ -1642,7 +1632,7 @@ void CudaCoolSetTime( COOL *d_cl, double dTime, double z, cudaStream_t stream ) 
 
 __global__ void CudaStiffStep(STIFF *s0, double *_y, double tstart, double *dtg, int nVars) {
     int id;
-    id = blockIdx.x * BLOCK_SIZE + threadIdx.x;
+    id = blockIdx.x * THREADS_PER_BLOCK + threadIdx.x;
     if(id >= nVars) return;
     if (dtg[id] <= 0) return;
 

@@ -25,10 +25,8 @@
  * which also lets the compiler inline it and statically size the kernel
  * stack.  Host code keeps using the function pointer.
  */
-#ifdef CUDACOOL
+#if defined(CUDACOOL) && defined(__CUDA_ARCH__)
 #include "cooling.h" /* for clDerivs() */
-#endif
-#ifdef __CUDA_ARCH__
 #define STIFF_DERIVS(s, t, y, q, d) clDerivs((t), (y), (q), (d), (s)->Data)
 #else
 #define STIFF_DERIVS(s, t, y, q, d) (s)->derivs((t), (y), (q), (d), (s)->Data)

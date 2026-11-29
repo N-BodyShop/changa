@@ -97,6 +97,7 @@ CProxy_PETreeMerger peTreeMergerProxy;
 #ifdef CUDA
 #ifdef CUDACOOL
 CProxy_PECool peCoolProxy;
+#endif
 /// @brief Proxies for the PE groups that ship interactions to the GPU
 CProxy_PEList peNodeLocalListProxy;
 CProxy_PEList peNodeRemoteListProxy;
@@ -115,7 +116,6 @@ CProxy_PEList* PEListProxies[] = {
     &pePartRemoteResumeListProxy
 };
 const int numPEListProxies = sizeof(PEListProxies) / sizeof(PEListProxies[0]);
-#endif
 #endif
 
 /// @brief Use the cache (always on)

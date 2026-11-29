@@ -278,7 +278,6 @@ public:
         void createStream(const CkCallback& cb);
         void donePrefetch(int chunk); // serialize remote chunk wrapper
         void serializeLocalTree();
-        void assignCUDAStreams(const CkCallback& cb);
         void setupuDot(const CkCallback& cb);
 #ifdef CUDACOOL
         int getNumActiveGasParts() { return numActiveGasParts; }

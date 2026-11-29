@@ -205,15 +205,6 @@ void DataManager::clearRegisteredPieces(const CkCallback& cb) {
 }
 
 #ifdef CUDA
-void DataManager::assignCUDAStreams(const CkCallback& cb) {
-  int tpIdx;
-  for(int i = 0; i < registeredTreePieces.size(); i++) {
-    tpIdx = registeredTreePieces[i].treePiece->getIndex();
-    treePieces[tpIdx].assignCUDAStream((intptr_t) &streams[tpIdx % numStreams]);
-  }
-  contribute(cb);
-}
-
 #ifdef CUDACOOL
 /// @brief Count the number of active gas particles on this node
 /// @param cb Callback function to re-start the main thread

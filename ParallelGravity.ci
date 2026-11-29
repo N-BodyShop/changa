@@ -281,8 +281,6 @@ mainmodule ParallelGravity {
     entry void startEwaldGPU();
     entry void finishEwaldGPU();
     entry void resumeRemoteChunk();
-    entry void createStreams(int _numStreams, const CkCallback& cb);
-    entry void assignCUDAStreams(const CkCallback& cb);
 #ifdef CUDACOOL
     entry void coolDataToGPU(const CkCallback& cb);
     entry void setupuDot(const CkCallback& cb);
@@ -553,7 +551,6 @@ const CkCallback& cb);
 #ifdef CUDACOOL
     entry void calculateNumActiveGasParticles(int bAll, int iActiveRung, const CkCallback& cb);
 #endif
-    entry void assignCUDAStream(intptr_t stream);
     entry void fillGPUBuffer(fillGPUMsg* msg);
     entry void updateParticles(intptr_t data, int partIndex);
     entry void flushInteractionsToGpu(intptr_t ptr_lc, intptr_t ptr_ds);

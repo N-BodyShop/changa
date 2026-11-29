@@ -933,7 +933,6 @@ class TreePiece : public CBase_TreePiece {
         // in the list of interations to the sent to the gpu, we flush
         // the list
         int numActiveBuckets; 
-        int myNumActiveParticles;
 #ifdef CUDACOOL
         int myNumActiveGasParticles;
 #endif
