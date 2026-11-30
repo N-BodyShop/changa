@@ -2089,7 +2089,19 @@ void PromoteToHotGasSmoothParams::initSmoothParticle(GravityParticle *p)
     p->fPromoteSum() = 0;
     p->fPromoteSumuPred() = 0;
     p->fPromoteuPredInit() = p->uPred();
-
+#ifndef NOCOOLING
+    if (p->massHot() == 0 && p->fESNrate() == 0
+        && dTime >= p->fTimeCoolIsOffUntil()) {
+        double T = CoolCodeEnergyToTemperature(tp->Cool(), &p->CoolParticle(),
+                                               p->uPred(),
+#ifdef COOLING_GRACKLE
+                                               p->fDensity, /* GRACKLE needs density */
+#endif
+                                               p->fMetals() );
+        if (T <= dEvapMinTemp)
+            TYPEReset(p, TYPE_FEEDBACK);
+        }
+#endif
 }
 void PromoteToHotGasSmoothParams::initTreeParticle(GravityParticle *p)
 {
@@ -2182,7 +2194,7 @@ void PromoteToHotGasSmoothParams::fcnSmooth(GravityParticle *p, int nSmooth,
                                          q->fMetals() );
         CkAssert(Tq < 2e11);
         if (q->uHot() == 0 && Tq <= dEvapMinTemp) continue;  
-		dot = xc*nnList[i].dx.x + yc*nnList[i].dx.y + zc*nnList[i].dx.y;
+		dot = xc*nnList[i].dx.x + yc*nnList[i].dx.y + zc*nnList[i].dx.z;
 		if (dot > 0 && dot*dot > dotcut2*nnList[i].fKey) {
             return;
             }
