@@ -37,16 +37,6 @@
 #  define HAPI_TRACE_END(ID) /* */
 #endif
 
-#define cudaChk(code) cudaErrorDie(code, #code, __FILE__, __LINE__)
-inline void cudaErrorDie(cudaError_t retCode, const char* code,
-                                              const char* file, int line) {
-  if (retCode != cudaSuccess) {
-    fprintf(stderr, "Fatal CUDA Error %s at %s:%d.\nReturn value %d from '%s'.",
-        cudaGetErrorString(retCode), file, line, retCode, code);
-    abort();
-  }
-}
-
 __device__ __constant__ EwaldReadOnlyData cachedData[1];
 __device__ __constant__ EwtData ewt[NEWH];  
 
@@ -1613,3 +1603,39 @@ __global__ void ZeroVars(VariablePartData *particleVars, int nVars) {
     particleVars[id].potential = 0.0;
     particleVars[id].dtGrav = 0.0;
 }
+
+#ifdef CUDACOOL
+/// @brief Wrapper function to launch a StiffStep kernel on the GPU
+/// @param d_Stiff Pointer to IntegratorContexts on the GPU
+/// @param d_y Pointer to dependent variables to integrate on the GPU
+/// @param d_dtg Pointer to integration times for each particle on the GPU
+/// @param tstart Starting time for integration
+/// @param numParts Number of GPU threads to launch
+/// @param stream CUDA stream to handle the calculation
+void PeODESolver(STIFF *d_Stiff, double *d_y, double *d_dtg, double tstart, int numParts, cudaStream_t stream) {
+    CudaStiffStep<<<numParts / THREADS_PER_BLOCK + 1, dim3(THREADS_PER_BLOCK), 0, stream>>>(d_Stiff, d_y, tstart, d_dtg, numParts);
+}
+
+__global__ void CudaclRatesRedshift( COOL *d_cl, double z, double dTime ) {
+  clRatesRedshift(d_cl, z, dTime);
+}
+
+/// @brief Wrapper function to update the cooling table on the GPU to the
+///        current redshift
+/// @param d_cl Pointer to the cooling table on the GPU
+/// @param z Current redshift of the simulation
+/// @param dTime Current simulation time
+void CudaCoolSetTime( COOL *d_cl, double dTime, double z, cudaStream_t stream ) {
+    CudaclRatesRedshift<<<1, 1, 0, stream>>>( d_cl, z, dTime );
+    cudaStreamSynchronize(stream);
+}
+
+__global__ void CudaStiffStep(STIFF *s0, double *_y, double tstart, double *dtg, int nVars) {
+    int id;
+    id = blockIdx.x * THREADS_PER_BLOCK + threadIdx.x;
+    if(id >= nVars) return;
+    if (dtg[id] <= 0) return;
+
+    StiffStep(&s0[id], &_y[id*s0[id].nv], tstart, dtg[id]);
+}
+#endif
