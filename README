@@ -6,7 +6,7 @@ ChaNGa_SPACE BRANCH, v1.0
 
 This is the version of ChaNGa developed within the EuroHPC SPACE Centre of
 Excellence (https://space-coe.eu).  The ChaNGa work in SPACE was led by
-Robert Wissing (University of Oslo).
+Robert Wissing (University of Oslo). 
 
 It includes several of the new features of the master branch (consolidated
 GPU kernels, node-wide cache, SFC load balancer, Reconverse support) and
@@ -37,6 +37,9 @@ Results of v1.0, compared with the version at the start of SPACE (August 2023):
   for a galaxy merger with 670M particles, and 84% from 32 to 256 LUMI nodes
   (32768 cores) for a cosmological box with 2.15B particles.
 - Weak scaling: 83 to 97% efficiency on up to 512 Deucalion nodes.
+
+The new features in this branch were developed in part with AI assistance
+(Claude Opus).
 
 Funded by the EuroHPC Joint Undertaking, grant agreement No 101093441.
 
