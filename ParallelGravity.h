@@ -337,6 +337,10 @@ public:
 /// (selfSources).  TreePieces only ever see this holder.
 struct NodeShuffleBuf {
     int srcNode;
+    int destNode;
+    /// Index of this transfer among those from srcNode to destNode in
+    /// this decomposition (see NODE_SHUFFLE_MAX_BYTES)
+    int iSplit;
     int nBins;
     int nPart;
     int nGas;
@@ -371,27 +375,35 @@ struct NodeShuffleBuf {
     std::vector<SelfSource> selfSources;
     bool isSelf() const { return !selfSources.empty(); }
 
-    static int alignUp(int n) { return (n + 15) & ~15; }
-    static int offGas(int npart) { return alignUp(npart*sizeof(GravityParticle)); }
-    static int offStar(int npart, int ngas) {
-        return offGas(npart) + alignUp(ngas*sizeof(extraSPHData));
+    // Computed in 64 bits: the caller checks the total against INT_MAX.
+    static int64_t alignUp(int64_t n) { return (n + 15) & ~(int64_t)15; }
+    static int64_t offGas(int64_t npart) {
+        return alignUp(npart*(int64_t)sizeof(GravityParticle));
+    }
+    static int64_t offStar(int64_t npart, int64_t ngas) {
+        return offGas(npart) + alignUp(ngas*(int64_t)sizeof(extraSPHData));
     }
     /// Size of the owned data buffer; never zero so that it is always a
     /// valid buffer to send or post.
-    static int dataBytes(int npart, int ngas, int nstar) {
-        int n = offStar(npart, ngas) + alignUp(nstar*sizeof(extraStarData));
+    static int64_t dataBytes(int64_t npart, int64_t ngas, int64_t nstar) {
+        int64_t n = offStar(npart, ngas)
+            + alignUp(nstar*(int64_t)sizeof(extraStarData));
         return n > 0 ? n : 16;
     }
 
     /// Inter-process holder (send or receive side)
-    NodeShuffleBuf(int srcnode, int nbins, int npart, int ngas, int nstar,
-                   int nloads)
-        : srcNode(srcnode), nBins(nbins), nPart(npart), nGas(ngas),
+    NodeShuffleBuf(int srcnode, int destnode, int isplit, int nbins,
+                   int npart, int ngas, int nstar, int nloads)
+        : srcNode(srcnode), destNode(destnode), iSplit(isplit), nBins(nbins), nPart(npart), nGas(ngas),
           nStar(nstar), nLoads(nloads), nPending(0) {
         bins = new ShuffleBin[nbins > 0 ? nbins : 1];
         loads = new double[nloads > 0 ? nloads : 1];
         parts_per_phase = new unsigned int[nloads > 0 ? nloads : 1];
-        nBytes = dataBytes(npart, ngas, nstar);
+        int64_t n = dataBytes(npart, ngas, nstar);
+        if(n > INT_MAX)
+            CkAbort("node shuffle: one bin of %d particles needs %lld bytes, over the 2 GiB limit of a transfer; use more TreePieces\n",
+                    npart, (long long)n);
+        nBytes = (int)n;
         data = new char[nBytes];
         particles = (GravityParticle *)data;
         pGas = (extraSPHData *)(data + offGas(npart));
@@ -400,7 +412,7 @@ struct NodeShuffleBuf {
     /// Intra-process holder: bins and loads only; particle arrays come
     /// from the nsources local pieces by handoff.
     NodeShuffleBuf(int srcnode, int nbins, int nloads, int nsources)
-        : srcNode(srcnode), nBins(nbins), nPart(0), nGas(0), nStar(0),
+        : srcNode(srcnode), destNode(srcnode), iSplit(0), nBins(nbins), nPart(0), nGas(0), nStar(0),
           nLoads(nloads), nPending(0), data(NULL), nBytes(0),
           particles(NULL), pGas(NULL), pStar(NULL) {
         bins = new ShuffleBin[nbins > 0 ? nbins : 1];

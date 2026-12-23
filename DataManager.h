@@ -88,11 +88,13 @@ protected:
 	/// Local TreePieces with particles to send, registered in
 	/// TreePiece::unshuffleParticles
 	std::vector<TreePiece *> shufflePieces;
-	/// Outgoing buffer per destination node (NULL if nothing to send)
+	/// Outgoing buffers: one per destination node with data, more when
+	/// it exceeds NODE_SHUFFLE_MAX_BYTES (indexed by ShuffleBin::iBuf)
 	std::vector<NodeShuffleBuf *> outShuffleBufs;
 	/// Zero-copy sends whose completion callbacks are outstanding
 	std::vector<NodeShuffleBuf *> sentShuffleBufs;
-	/// Zero-copy receives posted but not yet delivered, by source node
+	/// Zero-copy receives posted but not yet delivered, by tag
+	/// (source node and split)
 	std::map<int, NodeShuffleBuf *> postedShuffleBufs;
 	/// Local pieces that have not yet copied their bins into
 	/// outShuffleMsgs
@@ -303,11 +305,11 @@ public:
     void registerShuffle(TreePiece *tp);
     void startNodeShuffle(CkReductionMsg *msg);
     void nodeShuffleFillDone();
-    void acceptNodeShuffle(int srcNode, int nBins, ShuffleBin *bins,
+    void acceptNodeShuffle(int srcNode, int iSplit, int nBins, ShuffleBin *bins,
         int nLoads, double *loads, unsigned int *parts,
         int nPart, int nGas, int nStar, int nBytes, char *data,
         CkNcpyBufferPost *ncpyPost);
-    void acceptNodeShuffle(int srcNode, int nBins, ShuffleBin *bins,
+    void acceptNodeShuffle(int srcNode, int iSplit, int nBins, ShuffleBin *bins,
         int nLoads, double *loads, unsigned int *parts,
         int nPart, int nGas, int nStar, int nBytes, char *data);
     void nodeShuffleSent(CkDataMsg *msg);

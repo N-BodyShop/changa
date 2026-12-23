@@ -1300,7 +1300,7 @@ void TreePiece::fillNodeShuffle() {
   bool handedOff = false;
   for(size_t j = 0; j < myShuffleBins.size(); j++) {
     ShuffleBin &b = myShuffleBins[j];
-    NodeShuffleBuf *msg = dm->outShuffleBufs[b.destNode];
+    NodeShuffleBuf *msg = dm->outShuffleBufs[b.iBuf];
     if(msg->isSelf()) {
       // Destination is in this process: no copy here.  Hand my arrays
       // to the holder (freed when the last local destination has

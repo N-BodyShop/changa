@@ -257,7 +257,7 @@ mainmodule ParallelGravity {
     entry void clearRegisteredPieces(const CkCallback& cb);
     entry void combineLocalTrees(CkReductionMsg *m);
     entry void startNodeShuffle(CkReductionMsg *m);
-    entry void acceptNodeShuffle(int srcNode, int nBins, ShuffleBin bins[nBins],
+    entry void acceptNodeShuffle(int srcNode, int iSplit, int nBins, ShuffleBin bins[nBins],
         int nLoads, double loads[nLoads], unsigned int parts[nLoads],
         int nPart, int nGas, int nStar,
         int nBytes, nocopypost char data[nBytes]);

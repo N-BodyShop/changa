@@ -161,8 +161,9 @@ void DataManager::registerShuffle(TreePiece *tp) {
 /// @brief Reduction target: every TreePiece has registered its bins
 /// and contributed its (index, node) pair.
 ///
-/// Builds the piece-to-node map, sizes one NodeShuffleBuf per
-/// destination node with data, assigns every bin its offsets in that
+/// Builds the piece-to-node map, sizes the NodeShuffleBufs
+/// (one per destination node with data, more above
+/// NODE_SHUFFLE_MAX_BYTES), assigns every bin its offsets in that
 /// message, then asks each local piece to copy its bins in
 /// (TreePiece::fillNodeShuffle, which runs in parallel on the pieces'
 /// PEs).  The last piece to finish sends the messages
@@ -177,9 +178,17 @@ void DataManager::startNodeShuffle(CkReductionMsg *msg) {
   }
   delete msg;
 
+  // Assign every bin to a holder.  A process pair gets one holder, or
+  // several when its data exceeds NODE_SHUFFLE_MAX_BYTES; the split is
+  // between bins, so each holder is complete by itself.  The
+  // intra-process holder has no data buffer and is never split.
+  struct BufPlan {
+    int destNode, iSplit;
+    int nBins, nPart, nGas, nStar, nLoads;
+  };
   int nNodes = CkNumNodes();
-  std::vector<int> nBins(nNodes, 0), nPart(nNodes, 0), nGas(nNodes, 0),
-      nStar(nNodes, 0), nLoads(nNodes, 0);
+  std::vector<BufPlan> plans;
+  std::vector<int> openPlan(nNodes, -1);  // holder being filled, per node
   for(size_t i = 0; i < shufflePieces.size(); i++) {
     std::vector<ShuffleBin> &bins = shufflePieces[i]->myShuffleBins;
     for(size_t j = 0; j < bins.size(); j++) {
@@ -187,48 +196,59 @@ void DataManager::startNodeShuffle(CkReductionMsg *msg) {
       b.srcIndex = i;
       b.destNode = nodeOfPiece[b.destPiece];
       CkAssert(b.destNode >= 0 && b.destNode < nNodes);
-      b.iBin = nBins[b.destNode]++;
-      b.iPart = nPart[b.destNode];
-      nPart[b.destNode] += b.nPart;
-      b.iGas = nGas[b.destNode];
-      nGas[b.destNode] += b.nGas;
-      b.iStar = nStar[b.destNode];
-      nStar[b.destNode] += b.nStar;
-      b.iLoad = nLoads[b.destNode];
-      nLoads[b.destNode] += b.nLoads;
+      int iOpen = openPlan[b.destNode];
+      if(iOpen < 0 || (b.destNode != CkMyNode()
+           && NodeShuffleBuf::dataBytes((int64_t)plans[iOpen].nPart + b.nPart,
+                                        (int64_t)plans[iOpen].nGas + b.nGas,
+                                        (int64_t)plans[iOpen].nStar + b.nStar)
+              > NODE_SHUFFLE_MAX_BYTES)) {
+        BufPlan fresh = {b.destNode, iOpen < 0 ? 0 : plans[iOpen].iSplit + 1,
+                         0, 0, 0, 0, 0};
+        iOpen = openPlan[b.destNode] = (int)plans.size();
+        plans.push_back(fresh);
+      }
+      BufPlan &p = plans[iOpen];
+      b.iBuf = iOpen;
+      b.iBin = p.nBins++;
+      b.iPart = p.nPart;
+      p.nPart += b.nPart;
+      b.iGas = p.nGas;
+      p.nGas += b.nGas;
+      b.iStar = p.nStar;
+      p.nStar += b.nStar;
+      b.iLoad = p.nLoads;
+      p.nLoads += b.nLoads;
     }
   }
 
-  outShuffleBufs.assign(nNodes, (NodeShuffleBuf *)NULL);
-  int nMsgs = 0;
+  outShuffleBufs.assign(plans.size(), (NodeShuffleBuf *)NULL);
+  int nMsgs = (int)plans.size();
   long nSent = 0;
-  for(int n = 0; n < nNodes; n++) {
-    if(nBins[n] == 0)
-      continue;
-    if(n == CkMyNode()) {
+  long nBinsTotal = 0;
+  for(size_t n = 0; n < plans.size(); n++) {
+    const BufPlan &p = plans[n];
+    if(p.destNode == CkMyNode()) {
       // intra-process: destination pieces copy straight out of the
       // source pieces' arrays (handed over in fillNodeShuffle)
-      outShuffleBufs[n] = new NodeShuffleBuf(CkMyNode(), nBins[n], nLoads[n],
+      outShuffleBufs[n] = new NodeShuffleBuf(CkMyNode(), p.nBins, p.nLoads,
                                              (int)shufflePieces.size());
-      outShuffleBufs[n]->nPart = nPart[n];
-      outShuffleBufs[n]->nGas = nGas[n];
-      outShuffleBufs[n]->nStar = nStar[n];
+      outShuffleBufs[n]->nPart = p.nPart;
+      outShuffleBufs[n]->nGas = p.nGas;
+      outShuffleBufs[n]->nStar = p.nStar;
     }
     else {
       // inter-process: arrays owned by the holder, sent as one
       // nocopypost buffer
-      outShuffleBufs[n] = new NodeShuffleBuf(CkMyNode(), nBins[n], nPart[n],
-                                             nGas[n], nStar[n], nLoads[n]);
+      outShuffleBufs[n] = new NodeShuffleBuf(CkMyNode(), p.destNode, p.iSplit,
+                                             p.nBins, p.nPart, p.nGas, p.nStar,
+                                             p.nLoads);
     }
-    nMsgs++;
-    nSent += nPart[n];
+    nSent += p.nPart;
+    nBinsTotal += p.nBins;
   }
   if(verbosity >= 2) {
     // Every bin is one (source piece, destination piece) pair with
     // particles, i.e. exactly one message of the per-piece path.
-    long nBinsTotal = 0;
-    for(int n = 0; n < nNodes; n++)
-      nBinsTotal += nBins[n];
     fprintf(stderr, "Node %d PE %d: node shuffle: %d pieces send %ld particles in %d node transfers; %ld bins (= per-piece messages)\n",
              CkMyNode(), CkMyPe(), (int)shufflePieces.size(), nSent, nMsgs,
              nBinsTotal);
@@ -261,9 +281,7 @@ void DataManager::nodeShuffleFillDone() {
   NodeShuffleBuf *mine = NULL;
   for(size_t n = 0; n < bufs.size(); n++) {
     NodeShuffleBuf *b = bufs[n];
-    if(b == NULL)
-      continue;
-    if((int)n == CkMyNode()) {
+    if(b->isSelf()) {
       mine = b;
     }
     else {
@@ -276,9 +294,9 @@ void DataManager::nodeShuffleFillDone() {
       CkCallback cb(CkIndex_DataManager::nodeShuffleSent(NULL),
                     dMProxy[CkMyNode()]);
       if(verbosity >= 2)
-        fprintf(stderr, "Node %d PE %d: node shuffle: zero-copy send to node %d: %d bins, %d particles, %d bytes, source %p\n",
-                CkMyNode(), CkMyPe(), (int)n, b->nBins, b->nPart, b->nBytes, (void *)b->data);
-      dMProxy[n].acceptNodeShuffle(CkMyNode(), b->nBins, b->bins,
+        fprintf(stderr, "Node %d PE %d: node shuffle: zero-copy send to node %d split %d: %d bins, %d particles, %d bytes, source %p\n",
+                CkMyNode(), CkMyPe(), b->destNode, b->iSplit, b->nBins, b->nPart, b->nBytes, (void *)b->data);
+      dMProxy[b->destNode].acceptNodeShuffle(CkMyNode(), b->iSplit, b->nBins, b->bins,
           b->nLoads, b->loads, b->parts_per_phase,
           b->nPart, b->nGas, b->nStar,
           b->nBytes, CkSendBuffer(b->data, cb));
@@ -315,47 +333,49 @@ void DataManager::nodeShuffleSent(CkDataMsg *msg) {
 /// @brief Post entry method of the node receive: allocate the landing
 /// buffer for this source node and post it.  Runs when the metadata
 /// (bin table, loads) arrives, before the data.
-void DataManager::acceptNodeShuffle(int srcNode, int nBins, ShuffleBin *bins,
+void DataManager::acceptNodeShuffle(int srcNode, int iSplit, int nBins, ShuffleBin *bins,
     int nLoads, double *loads, unsigned int *parts,
     int nPart, int nGas, int nStar, int nBytes, char *data,
     CkNcpyBufferPost *ncpyPost) {
-  NodeShuffleBuf *b = new NodeShuffleBuf(srcNode, nBins, nPart, nGas, nStar,
-                                         nLoads);
+  NodeShuffleBuf *b = new NodeShuffleBuf(srcNode, CkMyNode(), iSplit, nBins,
+                                         nPart, nGas, nStar, nLoads);
   CkAssert(b->nBytes == nBytes);
   if(verbosity >= 2)
-    fprintf(stderr, "Node %d PE %d: node shuffle: post for source node %d: %d bins, %d particles, %d bytes, landing %p\n",
-             CkMyNode(), CkMyPe(), srcNode, nBins, nPart, nBytes, (void *)b->data);
+    fprintf(stderr, "Node %d PE %d: node shuffle: post for source node %d split %d: %d bins, %d particles, %d bytes, landing %p\n",
+             CkMyNode(), CkMyPe(), srcNode, iSplit, nBins, nPart, nBytes, (void *)b->data);
   memcpy(b->bins, bins, nBins*sizeof(ShuffleBin));
   if(nLoads > 0) {
     memcpy(b->loads, loads, nLoads*sizeof(double));
     memcpy(b->parts_per_phase, parts, nLoads*sizeof(unsigned int));
   }
+  // Tag: unique per (source node, split) on this node; decompositions
+  // do not overlap.
+  int tag = iSplit*CkNumNodes() + srcNode;
   // Record the landing buffer BEFORE matching and posting: the data
   // entry method may run before this one returns (the transfer can
   // complete inside the runtime calls below when the peer answers
   // within the same progress call), and it must find the entry.
   CmiLock(lockShuffle);
-  CkAssert(postedShuffleBufs.find(srcNode) == postedShuffleBufs.end());
-  postedShuffleBufs[srcNode] = b;
+  CkAssert(postedShuffleBufs.find(tag) == postedShuffleBufs.end());
+  postedShuffleBufs[tag] = b;
   CmiUnlock(lockShuffle);
-  // Tag: unique per source node on this node; one transfer per source
-  // node per decomposition, and decompositions do not overlap.
-  CkMatchBuffer(ncpyPost, 0, srcNode);
-  CkPostBuffer(b->data, nBytes, srcNode);
+  CkMatchBuffer(ncpyPost, 0, tag);
+  CkPostBuffer(b->data, nBytes, tag);
 }
 
 /// @brief The node receive has landed in the posted buffer; hand the
 /// bins to the destination pieces.
-void DataManager::acceptNodeShuffle(int srcNode, int nBins, ShuffleBin *bins,
+void DataManager::acceptNodeShuffle(int srcNode, int iSplit, int nBins, ShuffleBin *bins,
     int nLoads, double *loads, unsigned int *parts,
     int nPart, int nGas, int nStar, int nBytes, char *data) {
   if(verbosity >= 2)
-    fprintf(stderr, "Node %d PE %d: node shuffle: data from source node %d: %d bins, %d particles, %d bytes, data %p\n",
-             CkMyNode(), CkMyPe(), srcNode, nBins, nPart, nBytes, (void *)data);
+    fprintf(stderr, "Node %d PE %d: node shuffle: data from source node %d split %d: %d bins, %d particles, %d bytes, data %p\n",
+             CkMyNode(), CkMyPe(), srcNode, iSplit, nBins, nPart, nBytes, (void *)data);
+  int tag = iSplit*CkNumNodes() + srcNode;
   CmiLock(lockShuffle);
-  std::map<int, NodeShuffleBuf *>::iterator it = postedShuffleBufs.find(srcNode);
+  std::map<int, NodeShuffleBuf *>::iterator it = postedShuffleBufs.find(tag);
   if(it == postedShuffleBufs.end())
-    CkAbort("node shuffle: data arrived from node %d with no posted buffer", srcNode);
+    CkAbort("node shuffle: data arrived from node %d split %d with no posted buffer", srcNode, iSplit);
   NodeShuffleBuf *b = it->second;
   postedShuffleBufs.erase(it);
   CmiUnlock(lockShuffle);
