@@ -79,7 +79,7 @@ clDerivsData *CoolDerivsInit(COOL *cl)
     double dEMin;
 
     assert(cl != NULL);
-    Data = malloc(sizeof(clDerivsData));
+    Data = (clDerivsData *) malloc(sizeof(clDerivsData));
     assert(Data != NULL);
     Data->IntegratorContext = StiffInit( EPSINTEG, 1, Data, clDerivs);
     Data->cl = cl;
@@ -371,7 +371,11 @@ double AP_log_den_mp_percm3[] = { -10.25, -9.75, -9.25, -8.75, -8.25, -7.75, -7.
 			    -1.75, -1.25, -0.75, -0.25, 0.25, 0.75, 1.25, 1.75, 2.25 };
  
  
-double AP_Gamma_HI_factor[] = { 0.99805271764596307, 0.99877911567687988, 0.99589340865612034,
+/* The self-shielding tables are function-scope, so that the GPU cooling
+ * (CoolGPU.cu) builds them for the device too. */
+CUDA_DH static const double *clAPGammaHI(void)
+{
+  static const double AP_Gamma_HI_factor[] = { 0.99805271764596307, 0.99877911567687988, 0.99589340865612034,
 			  0.99562060764857702, 0.99165170359332663, 0.9900889877822455,
 			  0.98483276828954668, 0.97387675312245325, 0.97885673164000397,
 			  0.98356305803821331, 0.96655786672182487, 0.9634906824933207,
@@ -379,8 +383,13 @@ double AP_Gamma_HI_factor[] = { 0.99805271764596307, 0.99877911567687988, 0.9958
 			  0.61276011113763151, 0.16315185162187529, 0.02493663181368239,
 			  0.0044013580765645335, 0.00024172553511936628, 1.9576102058649783e-10,
 			  0.0, 0.0, 0.0, 0.0, 0.0 };
+  return AP_Gamma_HI_factor;
+}
+#define AP_Gamma_HI_factor (clAPGammaHI())
 
-double AP_Gamma_HeI_factor[] = { 0.99284882980782224, 0.9946618686265097, 0.98641914356740497,
+CUDA_DH static const double *clAPGammaHeI(void)
+{
+  static const double AP_Gamma_HeI_factor[] = { 0.99284882980782224, 0.9946618686265097, 0.98641914356740497,
 			   0.98867015777574848, 0.96519214493135597, 0.97188336387980656,
 			   0.97529866247535113 , 0.97412477991428936, 0.97904139838765991,
 			   0.98368372768570034, 0.96677432842215549, 0.96392622083382651,
@@ -388,9 +397,14 @@ double AP_Gamma_HeI_factor[] = { 0.99284882980782224, 0.9946618686265097, 0.9864
 			   0.62474472739578646, 0.17222786134467002, 0.025861959933038869,
 			   0.0045265030237581529, 0.00024724339438128221, 1.3040144591221284e-08,
 			   0.0, 0.0, 0.0, 0.0, 0.0};
+  return AP_Gamma_HeI_factor;
+}
+#define AP_Gamma_HeI_factor (clAPGammaHeI())
  
  
-double AP_Gamma_HeII_factor[] = { 0.97990208047216765, 0.98606251822654412,
+CUDA_DH static const double *clAPGammaHeII(void)
+{
+  static const double AP_Gamma_HeII_factor[] = { 0.97990208047216765, 0.98606251822654412,
 			0.97657215632444849, 0.97274858503068629, 0.97416108746560681,
 			0.97716929017896703, 0.97743607605974214, 0.97555305775319012,
 			0.97874250764784809, 0.97849791914637996, 0.95135572977973504,
@@ -398,8 +412,11 @@ double AP_Gamma_HeII_factor[] = { 0.97990208047216765, 0.98606251822654412,
 			0.6683745597121028, 0.51605924897038324, 0.1840253816147828,
 			0.035905775349044489, 0.0045537756654992923, 0.00035933897136804514,
 			1.2294426136470751e-06, 0.0, 0.0, 0.0, 0.0, 0.0 };
+  return AP_Gamma_HeII_factor;
+}
+#define AP_Gamma_HeII_factor (clAPGammaHeII())
 
-void clRates( COOL *cl, RATE *Rate, double T, double rho ) {
+CUDA_DH void clRates( COOL *cl, RATE *Rate, double T, double rho ) {
   double Tln;
   double xTln,wTln0,wTln1;
   RATES_T *RT0,*RT1;
@@ -702,7 +719,7 @@ void clPrintCoolFile( COOL *cl, PERBARYON *Y, RATE *Rate, double rho, FILE *fp )
 }
 
 
-void clAbunds( COOL *cl, PERBARYON *Y, RATE *Rate, double rho ) {
+CUDA_DH void clAbunds( COOL *cl, PERBARYON *Y, RATE *Rate, double rho ) {
   double en_B=rho*CL_B_gm;
   double rcirrHI   = (Rate->Coll_HI)/(Rate->Radr_HII);
   double rcirrHeI  = (Rate->Coll_HeI)/(Rate->Totr_HeII);
@@ -781,12 +798,12 @@ void clAbunds( COOL *cl, PERBARYON *Y, RATE *Rate, double rho ) {
  * removes no energy from the Gas ( similarly for Helium ) 
  * It also means photoionization doesn't add the 13.6eV, only the excess.
  */
-double clThermalEnergy( double Y_Total, double T ) {
+CUDA_DH double clThermalEnergy( double Y_Total, double T ) {
   return Y_Total*CL_Eerg_gm_degK3_2*T;
 
 }
 
-double clTemperature( double Y_Total, double E ) {
+CUDA_DH double clTemperature( double Y_Total, double E ) {
   return E/(Y_Total*CL_Eerg_gm_degK3_2);
 }
 
@@ -1015,7 +1032,7 @@ double clCoolLowT( double T ) {
 
 /* Returns Heating - Cooling excluding External Heating, units of ergs s^-1 g^-1 
    Public interface CoolEdotInstantCode */
-double clEdotInstant( COOL *cl, PERBARYON *Y, RATE *Rate, double rho,
+CUDA_DH double clEdotInstant( COOL *cl, PERBARYON *Y, RATE *Rate, double rho,
 		    double ZMetal,  double *dEdotHeat, double *dEdotCool)
 {
   double en_B = rho*CL_B_gm;
@@ -1087,7 +1104,7 @@ double clEdotInstant( COOL *cl, PERBARYON *Y, RATE *Rate, double rho,
 
 double clfTemp(void *Data, double T) 
 {
-  clDerivsData *d = Data; 
+  clDerivsData *d = (clDerivsData *) Data;
   
   d->its++;
   clRates( d->cl, &d->Rate, T, d->rho );
@@ -1117,7 +1134,7 @@ void clTempIteration( clDerivsData *d )
 
 void clDerivs(double x, const double *y, double *dHeat, double *dCool,
 	     void *Data) {
-  clDerivsData *d = Data;
+  clDerivsData *d = (clDerivsData *) Data;
 
   d->E = y[0];
   clTempIteration( d );
@@ -1298,7 +1315,7 @@ void CoolTableReadInfo( COOLPARAM *CoolParam, int cntTable, int *nTableColumns, 
 
 void CoolTableRead( COOL *Cool, int nData, void *vData)
 {
-   double *dTableData = vData;
+   double *dTableData = (double *) vData;
    int nTableColumns; 
    int nTableRows;
    int localcntTable = 0;

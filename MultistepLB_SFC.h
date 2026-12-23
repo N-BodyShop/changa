@@ -25,12 +25,14 @@ private:
     void init();
     bool QueryBalanceNow(int step);
 
-    decltype(BaseLB::LDStats::to_proc) *mapping;
-    decltype(BaseLB::LDStats::from_proc) *from;
     /// total computational cost to be balanced
     double dTotalLoad;
-    /// Maximum number of pieces per processor
-    double maxPieceProc;
+    /// Only the pieces with active particles migrate in this call
+    bool bActiveOnly;
+    /// The pieces per PE are capped in this call (SFCPlace::capPieces)
+    bool bCap;
+    /// phases (rungs) balanced before: their loads are measured
+    std::vector<bool> phaseSeen;
 
 public:
     MultistepLB_SFC(const CkLBOptions &);
@@ -38,35 +40,8 @@ public:
         init();
     }
 
-    class SFCObject
-    {
-    public:
-        /// index into LB stats->objData
-        int lbindex;
-        /// Spacial location of TreePiece
-        Vector3D<cosmoType> centroid;
-        SFC::Key key;
-        /// computational cost of this object
-        double load;
-
-        SFCObject() : lbindex(-1), load(0) {}
-        SFCObject(int _lbindex, double _load) :
-            lbindex(_lbindex),
-            load(_load)
-        {
-        }
-        bool operator<(const SFCObject &o) const{
-            return key < o.key;
-        }
-    };
-
     void work(BaseLB::LDStats* stats);
     void work2(BaseLB::LDStats* stats);
-    void sfcPrepare(std::vector<SFCObject> &tp_array,
-                    int nObjs, BaseLB::LDStats * stats,
-                    bool node_partition=false);
-    void sfcPartition(int nProcs, std::vector<SFCObject> & tp,
-                      BaseLB::LDStats *stats, bool node_partition=false);
     void pup(PUP::er &p);
 };
 

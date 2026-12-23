@@ -179,10 +179,17 @@ void Main::FormStars(double dTime, double dDelta)
     // Need to build tree since we just did a drift.
     buildTree(PHASE_FEEDBACK);
     double startTime = CkWallTimer();
+#if !defined(CORRPARTITION) && !defined(DRIFTDENSITY)
+    // With CORRPARTITION, fDensity is the partition density, drifted with
+    // the continuity equation, so it is current here.  A kernel-sum density
+    // would overwrite it (and fBall) and decouple it from fDensity0.
+    // With DRIFTDENSITY, fDensity is the last kernel density drifted with the
+    // continuity equation, so it is current here as well.
     DensitySmoothParams pDen(TYPE_GAS, 0);
     double dfBall2OverSoft2 = 4.0*param.dhMinOverSoft*param.dhMinOverSoft;
-    treeProxy.startSmooth(&pDen, 1, param.nSmooth, dfBall2OverSoft2,
+    treeProxy.startSmooth(prepareSmoothParams(&pDen), 1, param.nSmooth, dfBall2OverSoft2,
 			  CkCallbackResumeThread());
+#endif
 
     CkReductionMsg *msgCounts;
     treeProxy.FormStars(*(param.stfm), dTime, dDelta,
@@ -199,7 +206,7 @@ void Main::FormStars(double dTime, double dDelta)
 	if(verbosity)
 	    CkPrintf("Distribute Deleted gas\n");
 	DistDeletedGasSmoothParams pDGas(TYPE_GAS, 0);
-	treeProxy.startReSmooth(&pDGas, CkCallbackResumeThread());
+	treeProxy.startReSmooth(prepareSmoothParams(&pDGas), CkCallbackResumeThread());
 
 	}
 
@@ -463,8 +470,14 @@ GravityParticle *Stfm::FormStar(GravityParticle *p,  COOL *Cool, double dTime,
         starp->fLowNorm()=dMsolUnit*(dDeltaM-dSumHMStars)/dTotLowMass;
     }
 
+#ifdef CORRPARTITION
+    double massOld = p->mass;
+#endif
     p->mass -= dDeltaM;
     CkAssert(p->mass >= 0.0);
+#ifdef CORRPARTITION
+    corrPartitionKeepVolume(p, massOld);
+#endif
     starp->mass = dDeltaM;
     starp->fMassForm() = dDeltaM;
     if(p->mass < dMinGasMass) {

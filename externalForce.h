@@ -17,6 +17,11 @@ public:
     double dJ4;
     double dJ6;
     int bLogarithmicHalo;    ///< Type of halo is logarithmic
+    int bPowerLawPotential;  ///< Power-law circular speed v_c = R^beta
+    double dPowerLawPotentialBeta;      ///< Slope beta (-0.5 Kepler)
+    double dPowerLawPotentialSoftening; ///< Softening of the radius
+    int iPowerLawPotentialGeometry;     ///< 2 cylindrical, 3 spherical R
+    int iPowerLawPotentialForm;         ///< 0 power law, 1 bounded Kepler
     int bDoGasDrag;       /* Apply gas drag force to planetesimals */
     double dRadInfGas;       /* Inflation factor for radius of particles, used for gas drag calculations */
     double dSigma0;       /* Gas surface density at 1 AU */
@@ -48,6 +53,11 @@ inline void ExternalForce::pup(PUP::er &p) {
      p | dJ4;
      p | dJ6;
      p | bLogarithmicHalo;
+     p | bPowerLawPotential;
+     p | dPowerLawPotentialBeta;
+     p | dPowerLawPotentialSoftening;
+     p | iPowerLawPotentialGeometry;
+     p | iPowerLawPotentialForm;
      p | bDoGasDrag;
      p | dSigma0;
      p | bConstGasProf;

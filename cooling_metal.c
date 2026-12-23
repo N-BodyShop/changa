@@ -43,6 +43,12 @@ static const int MAXBISECTIONS = 64;
 #define Y_EMIN 1e-7
 
 #define TESTRATE 1e-3
+#define CL_LN10 2.302585092994045684 /* pow(10,x) = exp(CL_LN10*x) */
+#define CL_LN_EV_PER_K (-9.359150169629133) /* log(CL_eV_per_K) */
+/* The GPU cooling takes the logs and roots of T once per evaluation */
+#if defined(CUDACOOL) && defined(__CUDA_ARCH__)
+#define CL_SHARED_LOGS
+#endif
 /* #define CUBICTABLEINTERP   */
 /* #define USETABLE */
 
@@ -74,6 +80,8 @@ static const int MAXBISECTIONS = 64;
 
 /* Accuracy target for integrators */
 #define EPSINTEG  1e-3
+
+#include "cooling_hybrid.h"
 #define WARNINTEGITS 100
 #define MAXINTEGITS 10000
 
@@ -117,9 +125,11 @@ clDerivsData *CoolDerivsInit(COOL *cl)
     clDerivsData *Data;
 
     assert(cl != NULL);
-    Data = malloc(sizeof(clDerivsData));
+    Data = (clDerivsData *) malloc(sizeof(clDerivsData));
     assert(Data != NULL);
     Data->IntegratorContext = StiffInit(EPSINTEG, 4, Data, clDerivs);
+    Data->FloorIntegratorContext = StiffInit(EPSINTEG, CL_HYBRID_NV, Data, clHybridFloorDerivs);
+    Data->bFixedRates = 0;
     Data->cl = cl;
 
     return Data;
@@ -140,6 +150,7 @@ void CoolFinalize(COOL *cl )
 void CoolDerivsFinalize(clDerivsData *clData)
 {
     StiffFinalize(clData->IntegratorContext );
+    StiffFinalize(clData->FloorIntegratorContext);
     free(clData);
     }
 
@@ -187,7 +198,7 @@ void clInitConstants( COOL *cl, double dGmPerCcUnit, double dComovingGmPerCcUnit
 
  */ 
 
-void clSetAbundanceTotals(COOL *cl, double ZMetal, double *pY_H, double *pY_He, double *pY_eMax) {
+CUDA_DH void clSetAbundanceTotals(COOL *cl, double ZMetal, double *pY_H, double *pY_He, double *pY_eMax) {
     double Y_H, Y_He;
     
     if (ZMetal <= 0.1) {
@@ -204,7 +215,7 @@ void clSetAbundanceTotals(COOL *cl, double ZMetal, double *pY_H, double *pY_He, 
 
 }
 
-void CoolPARTICLEtoPERBARYON(COOL *cl, PERBARYON *Y, COOLPARTICLE *cp, double ZMetal) {
+CUDA_DH void CoolPARTICLEtoPERBARYON(COOL *cl, PERBARYON *Y, COOLPARTICLE *cp, double ZMetal) {
     double Y_H, Y_He, Y_eMax;
     clSetAbundanceTotals(cl,ZMetal,&Y_H,&Y_He,&Y_eMax);
     Y->HI = cp->f_HI*Y_H;
@@ -216,7 +227,7 @@ void CoolPARTICLEtoPERBARYON(COOL *cl, PERBARYON *Y, COOLPARTICLE *cp, double ZM
     Y->Total = Y->e + Y_H + Y_He + ZMetal/MU_METAL; 
 }
 
-void CoolPERBARYONtoPARTICLE(COOL *cl, PERBARYON *Y, COOLPARTICLE *cp, double ZMetal) {
+CUDA_DH void CoolPERBARYONtoPARTICLE(COOL *cl, PERBARYON *Y, COOLPARTICLE *cp, double ZMetal) {
     double Y_H, Y_He, Y_eMax;
     clSetAbundanceTotals(cl,ZMetal,&Y_H,&Y_He,&Y_eMax);
     cp->f_HI = Y->HI/Y_H;
@@ -671,7 +682,11 @@ double AP_log_den_mp_percm3[] = { -10.25, -9.75, -9.25, -8.75, -8.25, -7.75, -7.
 			    -3.25, -2.75, -2.25,
 			    -1.75, -1.25, -0.75, -0.25, 0.25, 0.75, 1.25, 1.75, 2.25 };
  
-double AP_Gamma_HI_factor[] = { 0.99805271764596307, 0.99877911567687988, 0.99589340865612034,
+/* The self-shielding tables are function-scope, so that the GPU cooling
+ * (CoolGPU.cu) builds them for the device too. */
+CUDA_DH static const double *clAPGammaHI(void)
+{
+  static const double AP_Gamma_HI_factor[] = { 0.99805271764596307, 0.99877911567687988, 0.99589340865612034,
 			  0.99562060764857702, 0.99165170359332663, 0.9900889877822455,
 			  0.98483276828954668, 0.97387675312245325, 0.97885673164000397,
 			  0.98356305803821331, 0.96655786672182487, 0.9634906824933207,
@@ -679,8 +694,13 @@ double AP_Gamma_HI_factor[] = { 0.99805271764596307, 0.99877911567687988, 0.9958
 			  0.61276011113763151, 0.16315185162187529, 0.02493663181368239,
 			  0.0044013580765645335, 0.00024172553511936628, 1.9576102058649783e-10,
 			  0.0, 0.0, 0.0, 0.0, 0.0 };
+  return AP_Gamma_HI_factor;
+}
+#define AP_Gamma_HI_factor (clAPGammaHI())
 
-double AP_Gamma_HeI_factor[] = { 0.99284882980782224, 0.9946618686265097, 0.98641914356740497,
+CUDA_DH static const double *clAPGammaHeI(void)
+{
+  static const double AP_Gamma_HeI_factor[] = { 0.99284882980782224, 0.9946618686265097, 0.98641914356740497,
 			   0.98867015777574848, 0.96519214493135597, 0.97188336387980656,
 			   0.97529866247535113 , 0.97412477991428936, 0.97904139838765991,
 			   0.98368372768570034, 0.96677432842215549, 0.96392622083382651,
@@ -688,9 +708,14 @@ double AP_Gamma_HeI_factor[] = { 0.99284882980782224, 0.9946618686265097, 0.9864
 			   0.62474472739578646, 0.17222786134467002, 0.025861959933038869,
 			   0.0045265030237581529, 0.00024724339438128221, 1.3040144591221284e-08,
 			   0.0, 0.0, 0.0, 0.0, 0.0};
+  return AP_Gamma_HeI_factor;
+}
+#define AP_Gamma_HeI_factor (clAPGammaHeI())
  
  
-double AP_Gamma_HeII_factor[] = { 0.97990208047216765, 0.98606251822654412,
+CUDA_DH static const double *clAPGammaHeII(void)
+{
+  static const double AP_Gamma_HeII_factor[] = { 0.97990208047216765, 0.98606251822654412,
 			0.97657215632444849, 0.97274858503068629, 0.97416108746560681,
 			0.97716929017896703, 0.97743607605974214, 0.97555305775319012,
 			0.97874250764784809, 0.97849791914637996, 0.95135572977973504,
@@ -698,8 +723,11 @@ double AP_Gamma_HeII_factor[] = { 0.97990208047216765, 0.98606251822654412,
 			0.6683745597121028, 0.51605924897038324, 0.1840253816147828,
 			0.035905775349044489, 0.0045537756654992923, 0.00035933897136804514,
 			1.2294426136470751e-6, 0.0, 0.0, 0.0, 0.0, 0.0 };
+  return AP_Gamma_HeII_factor;
+}
+#define AP_Gamma_HeII_factor (clAPGammaHeII())
 
-void clRates( COOL *cl, RATE *Rate, double T, double rho ) {
+CUDA_DH void clRates( COOL *cl, RATE *Rate, double T, double rho ) {
   double Tln;
 
   if (T >= cl->TMax) T=cl->TMax*(1.0 - EPS);   
@@ -708,6 +736,20 @@ void clRates( COOL *cl, RATE *Rate, double T, double rho ) {
 
   Rate->T = T;
   Rate->Tln = Tln; 
+#ifdef CL_SHARED_LOGS
+  /* The same functions with one log and one sqrt of T: round-off apart */
+  double Tsq = sqrt(T), TlneV = Tln + CL_LN_EV_PER_K;
+  Rate->Coll_HI = clRateCollHILn( TlneV );
+  Rate->Coll_HeI = clRateCollHeILn( TlneV );
+  Rate->Coll_HeII = clRateCollHeIILn( TlneV );
+
+  Rate->Radr_HII = clRateRadrHIISq( Tsq );
+  Rate->Radr_HeII = clRateRadrHeIILg( Tln*(1/CL_LN10) );
+  Rate->Diel_HeII = clRateDielHeIILn( T, Tln );
+  Rate->Chtr_HeII = clRateChtrHeII( T );  
+  Rate->Totr_HeII = Rate->Radr_HeII + Rate->Diel_HeII + Rate->Chtr_HeII;
+  Rate->Radr_HeIII = clRateRadrHeIIISq( Tsq );
+#else
   Rate->Coll_HI = clRateCollHI( T );
   Rate->Coll_HeI = clRateCollHeI( T );
   Rate->Coll_HeII = clRateCollHeII( T );
@@ -718,6 +760,7 @@ void clRates( COOL *cl, RATE *Rate, double T, double rho ) {
   Rate->Chtr_HeII = clRateChtrHeII( T );  
   Rate->Totr_HeII = Rate->Radr_HeII + Rate->Diel_HeII + Rate->Chtr_HeII;
   Rate->Radr_HeIII = clRateRadrHeIII( T );
+#endif
 
   Rate->Phot_HI = cl->R.Rate_Phot_HI;
   Rate->Phot_HeI = cl->R.Rate_Phot_HeI;
@@ -898,7 +941,7 @@ void clRates_Table( COOL *cl, RATE *Rate, double T, double rho) {
 }
 
 
-void clRateMetalTable(COOL *cl, RATE *Rate, double T, double rho, double Y_H, double ZMetal)
+CUDA_DH void clRateMetalTable(COOL *cl, RATE *Rate, double T, double rho, double Y_H, double ZMetal)
 {
   double tempT, tempnH,tempz, nH;
   double Tlog, nHlog; 
@@ -1417,12 +1460,12 @@ void clAbunds( COOL *cl, PERBARYON *Y, RATE *Rate, double rho, double ZMetal) {
  * removes no energy from the Gas ( similarly for Helium ) 
  * It also means photoionization doesn't add the 13.6eV, only the excess.
  */
-double clThermalEnergy( double Y_Total, double T ) {
+CUDA_DH double clThermalEnergy( double Y_Total, double T ) {
   return Y_Total*CL_Eerg_gm_degK3_2*T;
 
 }
 
-double clTemperature( double Y_Total, double E ) {
+CUDA_DH double clTemperature( double Y_Total, double E ) {
   return E/(Y_Total*CL_Eerg_gm_degK3_2);
 }
 
@@ -1437,10 +1480,8 @@ double clTemperaturePrimordial( COOL *cl, double Y_HI, double Y_HeI, double Y_He
  *     Collisional Ionization rates
  *-----------------------------------------------------------------*/
 /*     H + e- -> H+ + 2e-  Janev et al. 1987 (Abel 1996) */
-double clRateCollHI( double T ) {
-  double TL,arg;
-    
-  TL = log(T*CL_eV_per_K);
+CUDA_DH double clRateCollHILn( double TL ) {
+  double arg;
   arg = -32.713967867 + TL*(13.536556     + TL*(-5.73932875 +
       TL*(1.56315498 +
       TL*(-0.2877056     + TL*(3.48255977e-2 + TL*(-2.63197617e-3 +
@@ -1448,12 +1489,13 @@ double clRateCollHI( double T ) {
   if (arg < CL_MAX_NEG_EXP_ARG) return 0;
   return exp ( arg );
 }
+CUDA_DH double clRateCollHI( double T ) {
+  return clRateCollHILn( log(T*CL_eV_per_K) );
+}
   
 /*     He + e- -> He+ + 2e-  Janev et al. 1987 (Abel 1996) */
-double clRateCollHeI( double T ) {
-  double TL,arg;
-    
-  TL = log(T*CL_eV_per_K);
+CUDA_DH double clRateCollHeILn( double TL ) {
+  double arg;
   arg = -44.09864886  + TL*(23.91596563   + TL*(-10.7532302 + 
       TL*(3.05803875 + 
       TL*(-0.56851189    + TL*(6.79539123e-2 + TL*(-5.00905610e-3 +
@@ -1461,12 +1503,13 @@ double clRateCollHeI( double T ) {
   if (arg < CL_MAX_NEG_EXP_ARG) return 0;
   return exp( arg );
 }
+CUDA_DH double clRateCollHeI( double T ) {
+  return clRateCollHeILn( log(T*CL_eV_per_K) );
+}
 
 /*     He+ + e- -> He++ + 2e- Aladdin Database 1989 (Abel 1996) */
-double clRateCollHeII( double T ) { 
-  double TL,arg;
-
-  TL = log(T*CL_eV_per_K);
+CUDA_DH double clRateCollHeIILn( double TL ) { 
+  double arg;
   arg = -68.71040990  + TL*(43.93347633   + TL*(-18.4806699 + 
       TL*(4.70162649 +
       TL*(-0.76924663    + TL*(8.113042e-2   + TL*(-5.32402063e-3 + 
@@ -1474,24 +1517,30 @@ double clRateCollHeII( double T ) {
   if (arg < CL_MAX_NEG_EXP_ARG) return 0;
   return exp( arg );
 }
+CUDA_DH double clRateCollHeII( double T ) {
+  return clRateCollHeIILn( log(T*CL_eV_per_K) );
+}
 
 /*-----------------------------------------------------------------
  *     Radiative Recombination rates
  *-----------------------------------------------------------------*/
 /*     H+ + e- -> H + gam  Verner & Ferland 1996 */
-double clRateRadrHII( double T ) {
-  double Tsq = sqrt(T); 
+/* These take Tsq = sqrt(T), lnT = log(T) or lgT = log10(T) from the caller */
+CUDA_DH double clRateRadrHIISq( double Tsq ) {
 
-   return 7.982e-11/( Tsq*0.563615 *     
-   pow(1+Tsq*0.563615,0.252) * pow(1+Tsq*1.192167e-3,1.748));  
+   return 7.982e-11/( Tsq*0.563615 *
+   exp(0.252*log(1+Tsq*0.563615) + 1.748*log(1+Tsq*1.192167e-3)));
   /*  double lgT = log10(T); 
   double lg_rec; 
   lg_rec = -9.77199 -1.20330  * lgT + 0.891480 *pow(lgT, 2.0) -0.677734 * pow(lgT, 3.0) + 0.290476 * pow(lgT, 4.0) - 0.0746242 * pow(lgT, 5.0) + 0.0115600 * pow(lgT, 6.0) -0.00105994 * pow(lgT, 7.0) + 5.30408e-05 * pow(lgT, 8.0)  -1.11692e-06 * pow(lgT, 9.0);
   return exp10(lg_rec);  */
 }
+CUDA_DH double clRateRadrHII( double T ) {
+  return clRateRadrHIISq( sqrt(T) );
+}
 
 /*     He+ + e- -> He + gam  radiative  Verner & Ferland 1996 */
-double clRateRadrHeII( double T ) {
+CUDA_DH double clRateRadrHeIILg( double lgT ) {
   /* 
    * Note that these functions do not meet perfectly at 1e6 -- 2% difference 
    * The derivatives are different there also: So the apparent error is large 
@@ -1506,10 +1555,12 @@ double clRateRadrHeII( double T ) {
 
   /* fix the the 2% difference in at 1e6 K solving the bump problem in the cooling curve.*/
   /* method: take the data from verner & ferland (1996) and fit it with 9th order polynomial */  
-  double lgT = log10(T); 
+  /* Horner form: no pow() per power of lgT */
   double lg_rec;
-  lg_rec = -10.3217 + 0.749031* lgT - 1.66439*pow(lgT, 2.0) + 1.13114 * pow(lgT, 3.0) -0.459420 * pow(lgT, 4.0) + 0.114337 * pow(lgT, 5.0) -0.0174612 * pow(lgT, 6.0) + 0.00158680 * pow(lgT, 7.0) -7.86098e-05 * pow(lgT, 8.0) +  1.63398e-06 * pow(lgT, 9.0); 
-  return pow(10.0, lg_rec); 
+  lg_rec = -10.3217 + lgT*(0.749031 + lgT*(-1.66439 + lgT*(1.13114
+      + lgT*(-0.459420 + lgT*(0.114337 + lgT*(-0.0174612 + lgT*(0.00158680
+      + lgT*(-7.86098e-05 + lgT*1.63398e-06))))))));
+  return exp(CL_LN10*lg_rec);
   /* fit the curve from data generated from cloudy */  
   
   /* double lgT = log10(T); 
@@ -1518,19 +1569,25 @@ double clRateRadrHeII( double T ) {
   lg_rec = - 8.63240 -2.55916 * lgT + 2.36054 *pow(lgT, 2.0) -1.48299 * pow(lgT, 3.0) + 0.541563 * pow(lgT, 4.0) -0.120970 * pow(lgT, 5.0) + 0.0166637 * pow(lgT, 6.0) -0.00138250 * pow(lgT, 7.0) + 6.33987e-05 * pow(lgT, 8.0) - 1.23508e-06  * pow(lgT, 9.0);
   return exp10(lg_rec);  */
 }
+CUDA_DH double clRateRadrHeII( double T ) {
+  return clRateRadrHeIILg( log10(T) );
+}
 
 /*     He+ + e- -> He + gam  dielectronic  Aldovandi&Pequignot 1973 (Black 1981) */
-double clRateDielHeII( double T ) {
+CUDA_DH double clRateDielHeIILn( double T, double lnT ) {
   double T_inv = 1.0/T,arg;
 
   arg = -4.7e5*T_inv;
   if (arg < CL_MAX_NEG_EXP_ARG) return 0;
-  return 1.9e-3*pow(T,-1.5)*exp(arg)*(1+0.3*exp(-9.4e4*T_inv));
+  return 1.9e-3*exp(arg - 1.5*lnT)*(1+0.3*exp(-9.4e4*T_inv));
+}
+CUDA_DH double clRateDielHeII( double T ) {
+  return clRateDielHeIILn( T, log(T) );
 }
 
 #define CHTR_a 7.47e-15 
 
-double clRateChtrHeII(double T) {
+CUDA_DH double clRateChtrHeII(double T) {
   /*double T_4 = T/1e4; 
     if (T_4 < 0.6) 
     return CHTR_a * pow(0.6, 2.06)*(1. + 9.93* exp(-3.89 *0.6));
@@ -1542,11 +1599,13 @@ double clRateChtrHeII(double T) {
 }
 
 /*     He++ + e- -> He+ + gam  Verner & Ferland 1996 */
-double clRateRadrHeIII( double T ) {
-  double Tsq = sqrt(T);
+CUDA_DH double clRateRadrHeIIISq( double Tsq ) {
 
   return 1.891e-10/( Tsq*0.326686 *
-          pow(1+Tsq*0.326686,0.2476) * pow(1+Tsq*6.004084e-4,1.7524));
+          exp(0.2476*log(1+Tsq*0.326686) + 1.7524*log(1+Tsq*6.004084e-4)));
+}
+CUDA_DH double clRateRadrHeIII( double T ) {
+  return clRateRadrHeIIISq( sqrt(T) );
 }
 
 /*-----------------------------------------------------------------
@@ -1558,15 +1617,14 @@ double clRateRadrHeIII( double T ) {
 #define CL_ar       2.13164
 #define CL_br       (-0.1240)
 
-double clCoolBrem1( double T ) {
-  double Tlog10, Tsq;
-
-  Tlog10 = log10(T);
-  Tsq = sqrt(T);
+CUDA_DH double clCoolBrem1Lg( double T, double Tlog10, double Tsq ) {
   if (T < 3.2e5) 
      return Tsq*CL_Cbremss1*(CL_al+CL_bl*Tlog10)*CL_B_gm;
   else   
      return Tsq*CL_Cbremss1*(CL_ar+CL_br*Tlog10)*CL_B_gm;
+}
+CUDA_DH double clCoolBrem1( double T ) {
+  return clCoolBrem1Lg( T, log10(T), sqrt(T) );
 }
 
 #define CL_alog4   0.602059991
@@ -1575,16 +1633,14 @@ double clCoolBrem1( double T ) {
 #define CL_arII    (4.0*(CL_ar-CL_br*CL_alog4))
 #define CL_brII    (4.0*CL_br)
 
-double clCoolBrem2( double T ) {
-  double Tlog10, Tsq;
-
-  Tlog10 = log10(T);
-  Tsq = sqrt(T);
-
+CUDA_DH double clCoolBrem2Lg( double T, double Tlog10, double Tsq ) {
   if (T<12.8e5) 
     return Tsq*CL_Cbremss1*(CL_alII+CL_blII*Tlog10)*CL_B_gm;
   else
     return Tsq*CL_Cbremss1*(CL_arII+CL_brII*Tlog10)*CL_B_gm;
+}
+CUDA_DH double clCoolBrem2( double T ) {
+  return clCoolBrem2Lg( T, log10(T), sqrt(T) );
 }
 
 /*-----------------------------------------------------------------
@@ -1593,31 +1649,31 @@ double clCoolBrem2( double T ) {
 #define CL_aHII  0.0215964
 #define CL_b     0.270251
 
-double clCoolRadrHII( double T ) {
+CUDA_DH double clCoolRadrHIIPow( double T, double Tpow ) {
 
-  double Tpow;
-    
-  Tpow=pow(T,CL_b);
   /* return CL_B_gm*(CL_eHI+exp(-CL_aHII*Tpow)*CL_k_Boltzmann*T); */
   /* Though 13.6eV is lost to the Gas as radiation, calculating the
    * Energy using u = 3/2 k T requires we don't subtract it here.
    */
   return CL_B_gm*(exp(-CL_aHII*Tpow)*CL_k_Boltzmann*T);
 }
+CUDA_DH double clCoolRadrHII( double T ) {
+  return clCoolRadrHIIPow( T, exp(CL_b*log(T)) );
+}
  
-double clCoolRadrHeII( double T ) {
+CUDA_DH double clCoolRadrHeIIPow( double T, double Tpow ) {
 
-  double Tpow;
-    
-  Tpow=pow(T,CL_b);
   return CL_B_gm*(exp(-(CL_aHII*pow(13.6/24.59,CL_b))*Tpow)*CL_k_Boltzmann*T);
 }
+CUDA_DH double clCoolRadrHeII( double T ) {
+  return clCoolRadrHeIIPow( T, exp(CL_b*log(T)) );
+}
 
-double clCoolRadrHeIII( double T ) {
-  double Tpow;
-    
-  Tpow=pow(T,CL_b);
+CUDA_DH double clCoolRadrHeIIIPow( double T, double Tpow ) {
   return CL_B_gm*(exp(-(CL_aHII*pow(13.6/54.42,CL_b))*Tpow)*CL_k_Boltzmann*T);
+}
+CUDA_DH double clCoolRadrHeIII( double T ) {
+  return clCoolRadrHeIIIPow( T, exp(CL_b*log(T)) );
 }
 
 /*-----------------------------------------------------------------
@@ -1636,7 +1692,7 @@ double clCoolRadrHeIII( double T ) {
 #define CL_fHI   -0.0422634
 #define CL_bHI_old  1.18348e05
 
-double clCoolLineHI( double T ) {
+CUDA_DH double clCoolLineHI( double T ) {
   double lnT, ln_cool, arg;
   arg = -CL_bHI_old/T;
   lnT = log(T); 
@@ -1649,7 +1705,7 @@ double clCoolLineHI( double T ) {
 #define CL_aHI  7.5e-19
 #define CL_bHI  1.18348e05
 
-double clCoolLineHI( double T ) {
+CUDA_DH double clCoolLineHI( double T ) {
   double T_inv, arg;
   double Cen_correctn = 1.0/(1.0+sqrt(T/1.0e5));
 
@@ -1667,7 +1723,7 @@ double clCoolLineHI( double T ) {
 #define CL_dHeI   6.26898
 #define CL_fHeI   -0.125976
 #define CL_bHeI_old  1.3179e04
-double clCoolLineHeI( double T ) {
+CUDA_DH double clCoolLineHeI( double T ) {
   double lnT, ln_cool, arg;
   arg = -CL_bHeI_old/T;
   lnT = log(T); 
@@ -1680,14 +1736,14 @@ double clCoolLineHeI( double T ) {
 #define CL_bHeI   1.3179e04
 #define CL_p_HeI  0.1687
 
-double clCoolLineHeI( double T ) {
+CUDA_DH double clCoolLineHeI( double T ) {
   double T_inv,arg;
   double Cen_correctn = 1.0/(1.0+sqrt(T/1.0e5));
 
   T_inv=1.0/T;
   arg = -CL_bHeI*T_inv;
   if (arg < CL_MAX_NEG_EXP_ARG) return 0;
-  return CL_B_gm*CL_aHeI*exp(-CL_bHeI*T_inv)*pow(T_inv,CL_p_HeI)*Cen_correctn;
+  return CL_B_gm*CL_aHeI*exp(-CL_bHeI*T_inv - CL_p_HeI*log(T))*Cen_correctn;
 }
 #endif
 
@@ -1700,7 +1756,7 @@ double clCoolLineHeI( double T ) {
 #define CL_fHeII  -0.133835
 #define CL_bHeII_old  4.73638e05
 
- double clCoolLineHeII( double T ) {
+ CUDA_DH double clCoolLineHeII( double T ) {
   double lnT, ln_cool, arg;
   arg = -CL_bHeII_old/T;
   lnT = log(T); 
@@ -1714,7 +1770,7 @@ double clCoolLineHeI( double T ) {
 #define CL_bHeII   4.73638e05
 #define CL_p_HeII  0.397
 
-double clCoolLineHeII( double T ) {
+CUDA_DH double clCoolLineHeII( double T ) {
 
   double T_inv,arg;
   double Cen_correctn = 1.0/(1.0+sqrt(T/1.0e5));
@@ -1722,11 +1778,11 @@ double clCoolLineHeII( double T ) {
   T_inv=1.0/T;
   arg = -CL_bHeII*T_inv;
   if (arg < CL_MAX_NEG_EXP_ARG) return 0;
-  return CL_B_gm*CL_aHeII*exp(-CL_bHeII*T_inv)*pow(T_inv,CL_p_HeII)*Cen_correctn;
+  return CL_B_gm*CL_aHeII*exp(-CL_bHeII*T_inv - CL_p_HeII*log(T))*Cen_correctn;
 }
 #endif
 
-double clCoolLowT( double T ) {
+CUDA_DH double clCoolLowT( double T ) {
     double x;
     /* Cooling Rate for low T, fit from Bromm et al. MNRAS, 328, 969 (Figure 1). by Maschenko */
     /* Fit for metallicity Z = 0.001 -- scales linearly with Z */
@@ -1735,7 +1791,7 @@ double clCoolLowT( double T ) {
     
     if (T > 1e4 || T <= 10.001) return 0;
     x = log10(log10(log10(T)));
-    return pow(10.0,-27.81 + 2.928*x - 0.6982*x*x);
+    return exp(CL_LN10*(-27.81 + 2.928*x - 0.6982*x*x));
     }
 
 /* Returns Heating - Cooling excluding External Heating, units of ergs s^-1 g^-1 
@@ -1825,7 +1881,7 @@ double clEdotInstant_Table( COOL *cl, PERBARYON *Y, RATE *Rate, double rho,
 
 /* Returns Heating - Cooling excluding External Heating, units of ergs s^-1 g^-1 
    Public interface CoolEdotInstantCode */
-double clEdotInstant( COOL *cl, PERBARYON *Y, RATE *Rate, double rho,
+CUDA_DH double clEdotInstant( COOL *cl, PERBARYON *Y, RATE *Rate, double rho,
 		      double ZMetal, double *dEdotHeat, double *dEdotCool )
 {
   double en_B = rho*CL_B_gm;
@@ -1842,19 +1898,28 @@ double clEdotInstant( COOL *cl, PERBARYON *Y, RATE *Rate, double rho,
       LowTCool = -clCoolLowT(Rate->T)*cl->R.Cool_LowTFactor*en_B*ZMetal
 	  *x*(3-3*fabs(x)+x*x);
       }
+#ifdef CL_SHARED_LOGS
+  const double Tsq = sqrt(Rate->T), Tlg = Rate->Tln*(1/CL_LN10);
+  const double Tpow = exp(CL_b*Rate->Tln);
+#define CL_BREM( _f ) _f##Lg( Rate->T, Tlg, Tsq )
+#define CL_RADR( _f ) _f##Pow( Rate->T, Tpow )
+#else
+#define CL_BREM( _f ) _f( Rate->T )
+#define CL_RADR( _f ) _f( Rate->T )
+#endif
   *dEdotCool =
 #ifndef NOCOMPTON
      Y->e * cl->R.Cool_Comp * ( Rate->T - cl->R.Tcmb ) 
 #endif
     + 
-    ne * (clCoolBrem1(Rate->T) * ( Y->HII + Y->HeII ) +
-	  clCoolBrem2(Rate->T) * Y->HeIII +
+    ne * (CL_BREM(clCoolBrem1) * ( Y->HII + Y->HeII ) +
+	  CL_BREM(clCoolBrem2) * Y->HeIII +
 	  
 	  cl->R.Cool_Diel_HeII * Y->HeII * Rate->Diel_HeII +
 
-	  clCoolRadrHII(Rate->T) * Y->HII * Rate->Radr_HII  +
-	  clCoolRadrHeII(Rate->T) * Y->HeII * Rate->Radr_HeII +
-	  clCoolRadrHeIII(Rate->T) * Y->HeIII * Rate->Radr_HeIII +
+	  CL_RADR(clCoolRadrHII) * Y->HII * Rate->Radr_HII  +
+	  CL_RADR(clCoolRadrHeII) * Y->HeII * Rate->Radr_HeII +
+	  CL_RADR(clCoolRadrHeIII) * Y->HeIII * Rate->Radr_HeIII +
 
 	  clCoolLineHI(Rate->T) * Y->HI +
 	  clCoolLineHeI(Rate->T) * Y->HeI +
@@ -1888,7 +1953,7 @@ double clEdotInstant( COOL *cl, PERBARYON *Y, RATE *Rate, double rho,
 
 double clfTemp(void *Data, double T) 
 {
-  clDerivsData *d = Data; 
+  clDerivsData *d = (clDerivsData *) Data; 
   d->its++;
   CLRATES( d->cl, &d->Rate, T, d->rho );
   clRateMetalTable(d->cl, &d->Rate, T, d->rho, d->Y_H, d->ZMetal); 
@@ -1918,9 +1983,9 @@ void clTempIteration( clDerivsData *d )
  clAbunds( d->cl, &d->Y, &d->Rate, d->rho, d->ZMetal);
 }
 
-void clDerivs(double x, const double *y, double *dGain, double *dLoss,
+CUDA_DH void clDerivs(double x, const double *y, double *dGain, double *dLoss,
 	     void *Data) {
-  clDerivsData *d = Data;
+  clDerivsData *d = (clDerivsData *) Data;
   double T,ne,nHI, internalheat = 0, externalheat = 0;
   double internalcool = 0;
   double en_B = d->rho*CL_B_gm;
@@ -1942,10 +2007,11 @@ void clDerivs(double x, const double *y, double *dGain, double *dLoss,
 
   d->Y.Total = d->Y.e + d->Y_H + d->Y_He + d->ZMetal/MU_METAL;
   T = clTemperature( d->Y.Total, d->E );
-  CLRATES( d->cl, &d->Rate, T, d->rho ); 
+  if (!d->bFixedRates) CLRATES( d->cl, &d->Rate, T, d->rho );
+  dGain[0] = dLoss[0] = 0.0;
   externalheat = d->ExternalHeating;
   if (d->bCool) {
-    clRateMetalTable(d->cl, &d->Rate, T, d->rho, d->Y_H, d->ZMetal);
+    if (!d->bFixedRates) clRateMetalTable(d->cl, &d->Rate, T, d->rho, d->Y_H, d->ZMetal);
     CLEDOTINSTANT( d->cl, &d->Y, &d->Rate, d->rho, d->ZMetal, &internalheat, &internalcool );
     
     dGain[0] = internalheat;
@@ -2019,210 +2085,8 @@ void clSetyscale( COOL *cl, double Y_H, double Y_He, double *y, double *yscale) 
 
 void clIntegrateEnergy(COOL *cl, clDerivsData *clData, PERBARYON *Y, double *E, 
 		       double ExternalHeating, double rho, double ZMetal, double tStep ) {
-
-/* Make sure no values are near roundoff ~ (1e-14)*Y_i */
-#define YHMIN 1e-12
-#define YHeMIN 1e-13
-
-  const int array_length=4;
-
-  double y[array_length],yin[array_length],EMin,YTotal ;
-  double t=0;
-  clDerivsData *d = clData;
-  STIFF *sbs = d->IntegratorContext;
-  int its = 0;
-  FILE *fp; 
- 
-  if (tStep == 0) return;
-  d->bCool = 1;
-  if (tStep < 0) {
-      tStep = fabs(tStep);
-      d->bCool = 0;
-      }
-
-#ifdef Y_EMIN
-  if (Y->e < Y_EMIN) Y->e = Y_EMIN;
-#endif
-
-  y[0] = yin[0] = *E;
-  y[1] = yin[1] = Y->HI;
-  y[2] = yin[2] = Y->HeI;
-  y[3] = yin[3] = Y->HeII;
-
-  d->rho = rho;
-  d->ExternalHeating = ExternalHeating;
-  d->ZMetal = ZMetal; 
-  clSetAbundanceTotals( cl, ZMetal, &d->Y_H, &d->Y_He, &d->Y_eMax );
-  
-/* H, He total from cl now -- in future from particle */
-  YTotal = Y->HII + Y->HeII + 2*Y->HeIII + d->Y_H + d->Y_He + d->ZMetal/MU_METAL; 
-
-  EMin = clThermalEnergy( YTotal, cl->TMin );
-
-#ifdef COOLDEBUG
-  if (cl->p->iOrder == PARTICLEIORD) { 
-    printf("dydt[0]: %e, dydt[1]: %e, dydt[2]: %e, dydt[3]: %e\n",dydt[0],dydt[1],dydt[2],dydt[3]);
-    clDerivs( d, t, yin-1, dydt-1); /*, sqrt(cl->p->fBall2/2.0) );*/
-    printf("tStep %g \n", tStep);
-    printf("rho %g \n", rho*CL_B_gm); 
-    printf("Temperature %g \n", d->Rate.T);
-    printf("Y e:%g Total:%g HI:%g HII:%g HeI:%g HeII:%g HeIII:%g\n",Y->e, YTotal, Y->HI, Y->HII, Y->HeI, Y->HeII, Y->HeIII);
-    printf("dydt[0]: %e, dydt[1]: %e, dydt[2]: %e, dydt[3]: %e \n",dydt[0],dydt[1],dydt[2],dydt[3]);
-/*  printf("Cooling p %i: %f %f %g %g %g %g %f %f %g %g %g %g \n",cl->p->iOrder,cl->z,d->Rate.T,rho,cl->p->fMass,cl->p->fBall2,*E,ExternalHeating, ZMetal, d->Rate.Cool_Metal, d->Rate.Heat_Metal, clCoolTotal(cl, Y, &d->Rate, rho, ZMetal), clHeatTotal(cl, Y, &d->Rate) ); 
-    printf("Cooling p %i \n", cl->p->iOrder); 
-    printf("temperature %g \n", d->Rate.T);
-    printf("redshift %g rho %g \n",cl->z, rho*CL_B_gm);
-    printf("PdV %e \n",ExternalHeating); 
-    printf("Y_H %g, Y_He %g \n", d->Y_H, d->Y_He); 
-    clPrintCool(cl, Y, &d->Rate, rho);  
-    printf("delt %e \n", tStep);  
-    printf("Ein %e \n", *E);
-    printf("dydt %e \n", (dydt-1)[1]); 
-    printf("totalcool %g \n",clCoolTotal(cl, Y, &d->Rate, rho, ZMetal)); 
-    printf("totalheat %g \n",clHeatTotal(cl, Y, &d->Rate));
-    printf("metalcool %g \n", d->Rate.Cool_Metal); 
-    printf("metalheat %g \n", d->Rate.Heat_Metal); */
-    printf("Internal %e \n",CLEDOTINSTANT( d->cl, &d->Y, &d->Rate, d->rho, d->ZMetal ));
-    printf("PdV %e \n",ExternalHeating); 
-    printf("Edot %g \n", dydt[0]);
-    printf("dbCool %d \n",d->bCool);
-    printf("E %g \n", *E); 
-
-    
-    FILE *fpdebug;
-    fpdebug = fopen("cooldebug.txt","a");
-    fprintf(fpdebug, "\ntStep %g \n", tStep); 
-    fprintf(fpdebug, "Y e:%g Total:%g HI:%g HII:%g HeI:%g HeII:%g HeIII:%g\n",Y->e, Y->Total, Y->HI, Y->HII, Y->HeI, Y->HeII, Y->HeIII); 
-    clPrintCoolFile(cl, Y, &d->Rate, rho, fpdebug);       
-    fprintf(fpdebug, "Metalicity %g \n", d->ZMetal);
-    fprintf(fpdebug, "redshift %g \n", cl->z);
-    fprintf(fpdebug, "rho %g \n", rho*CL_B_gm); 
-    fprintf(fpdebug, "temperature %g \n", d->Rate.T);
-    fprintf(fpdebug, "Y %g %g %g %g %g %g %g\n",Y->e, Y->Total, Y->HI, Y->HII, Y->HeI, Y->HeII, Y->HeIII); 
-    fprintf(fpdebug, "Internal %e \n",CLEDOTINSTANT( d->cl, &d->Y, &d->Rate, d->rho, d->ZMetal ));
-    fprintf(fpdebug, "PdV %e \n",ExternalHeating);
-    fprintf(fpdebug, "Edot %e \n", dydt[0]);  
-    fprintf(fpdebug, "E %g \n", *E); 
-    /*fprintf(fpdebug, "units %e %e %e %e %e \n", cl->dGmPerCcUnit, cl->dComovingGmPerCcUnit, cl->dErgPerGmUnit, cl->dSecUnit, cl->dKpcUnit );*/
-    fclose(fpdebug);
-  }
- #endif
-
- {
-     double ymin[array_length];
-     ymin[1] = YHMIN;
-     ymin[2] = YHeMIN;
-     ymin[3] = YHeMIN;
-
-      YTotal = (d->Y_H) + (d->Y_H - ymin[1]) + d->Y_He + ymin[3] +
-	2.0*(d->Y_He - ymin[2] - ymin[3]) + d->ZMetal/MU_METAL;
-      EMin = clThermalEnergy( YTotal, cl->TMin );
-      ymin[0] = EMin;
-      StiffSetYMin(sbs, ymin);
-      
-      StiffStep( sbs, y, t, tStep);
-      if(y[1] > d->Y_H) y[1] = d->Y_H;
-      if(y[2] > d->Y_He) y[2] = d->Y_He;
-      if(y[3] > d->Y_He) y[3] = d->Y_He;
-      if (fabs(y[2])+fabs(y[3]) > d->Y_He) {
-	  if(y[2] > y[3]) y[3] = d->Y_He - y[2]; 
-	  else y[2] = d->Y_He - y[3]; 
-	  } 
-
-      if(y[1] < YHMIN) y[1] = YHMIN;
-      if(y[2] < YHeMIN) {
-	y[2] = YHeMIN;
-	if (d->Y_He - y[2] - y[3] < YHeMIN) y[3] = d->Y_He - y[2] - YHeMIN;
-      }
-      if(y[3] < YHeMIN) {
-	y[3] = YHeMIN;
-	if (d->Y_He - y[2] - y[3] < YHeMIN) y[2] = d->Y_He - y[3] - YHeMIN;
-      }
-
-      YTotal = (d->Y_H) + (d->Y_H - y[1]) + d->Y_He + y[3] +
-	2.0*(d->Y_He - y[2] - y[3]) + d->ZMetal/MU_METAL;
-      EMin = clThermalEnergy( YTotal, cl->TMin );
-
-
-#ifdef ASSERTENEG      
-      assert(*y > 0.0);
-#else
-      if (y[0] < EMin) {
-	y[0] = EMin;
-      }
-#endif   
-   cl->its = 1;
-   }
-
-   *E = y[0];
-   d->E = y[0];
-   Y->HI = y[1];
-   Y->HeI = y[2];
-   Y->HeII = y[3];
-   Y->HeIII = d->Y_He - Y->HeI - Y->HeII;
-   Y->HII = d->Y_H - Y->HI;
-   Y->e = Y->HII + Y->HeII + 2*Y->HeIII;
-   Y->Total = Y->e + d->Y_H + d->Y_He + d->ZMetal/MU_METAL;  /* H total from cl now -- in future from particle */ /*as two hydrogen atoms make one molecular hydrogen particle, subtract off number of molecules to avoid double counting particles CC */
-
-#ifdef COOLDEBUG
-   /* Table of cooling and heating terms that can be read into an idl function to create a nice cooling curve*/
-   if (cl->p->iOrder == PARTICLEIORD) {
-     FILE *cooldebug;
-     cooldebug = fopen("cooldebug_table.txt","a");
-     double en_B = d->rho*CL_B_gm, Edot, LowTCool;
-     double  T = clTemperature( Y->Total, *E ), ne = en_B*Y->e;
-     RATE *Rate = &d->Rate;
-
-     CLRATES( d->cl, &d->Rate, T, d->rho);
-#define DTFRACLOWTCOOL 0.25
-     if (Rate->T > cl->R.Tcmb*(1+DTFRACLOWTCOOL))
-       LowTCool = clCoolLowT(Rate->T)*cl->R.Cool_LowTFactor*en_B*ZMetal;
-     else if (Rate->T < cl->R.Tcmb*(1-DTFRACLOWTCOOL))
-       LowTCool = -clCoolLowT(Rate->T)*cl->R.Cool_LowTFactor*en_B*ZMetal;
-     else {
-       double x = (Rate->T/cl->R.Tcmb-1)*(1./DTFRACLOWTCOOL);
-       LowTCool = -clCoolLowT(Rate->T)*cl->R.Cool_LowTFactor*en_B*ZMetal
-	 *x*(3-3*fabs(x)+x*x);
-      }
-
-     Edot = clEdotInstant( cl, &d->Y, &d->Rate, d->rho, d->ZMetal );
-     /*T [K]  Energy Density  e  H2  HI  HII  HeI  HeII  HeIII  shield  Edot  Cool_Comp  Brem  Diel  Radr  LineHI  LineHeI  LineHeII  LineH2_H  LineH2_H2  LineH2_He  LineH2_e  LineH2_HII  Coll  CollH2  LowT  MCool  Cool  Phot  PhotH2  MHeat     */
-     fprintf(cooldebug,"%#2f, %#2e, %#2f, %#2e, %g, %g, %g, %g, %g, %g, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e, %#2e\n",
-             T, y[0], en_B, ne, 0.0, Y->HI, Y->HII, Y->HeI, Y->HeII, Y->HeIII, 1.0, Edot,
-	     -1.0*Y->e*cl->R.Cool_Comp*(T - cl->R.Tcmb),
-	     -1.0*ne*(clCoolBrem1(T) * ( Y->HII + Y->HeII ) + clCoolBrem2(T) * Y->HeIII),
-	     -1.0*ne*(cl->R.Cool_Diel_HeII * Y->HeII * Rate->Diel_HeII),
-	     -1.0*ne*(clCoolRadrHII(T)*Y->HII*Rate->Radr_HII + 
-                      clCoolRadrHeII(T)*Y->HeII*Rate->Radr_HeII + 
-                      clCoolRadrHeIII(T)*Y->HeIII*Rate->Radr_HeIII),
-	     -1.0*ne*(clCoolLineHI(T)*Y->HI),
-	     -1.0*ne*(clCoolLineHeI(T)*Y->HeI),
-	     -1.0*ne*(clCoolLineHeII(T)*Y->HeII),
-	     0.0,
-	     0.0,
-	     0.0,
-	     0.0,
-	     0.0,
-	     -1.0*ne*(cl->R.Cool_Coll_HI*Y->HI*Rate->Coll_HI + cl->R.Cool_Coll_HeI*Y->HeI*Rate->Coll_HeI + cl->R.Cool_Coll_HeII*Y->HeII*Rate->Coll_HeII),
-	     0.0,
-	     LowTCool,
-	     -1.0*Rate->Cool_Metal,
-	     -1.0*(   Y->e*cl->R.Cool_Comp*(T-cl->R.Tcmb) + 
-	              ne*(clCoolBrem1(T)*(Y->HII + Y->HeII) + clCoolBrem2(T)*Y->HeIII) +  
-	              ne*(cl->R.Cool_Diel_HeII*Y->HeII*Rate->Diel_HeII) + 
-	              ne*(clCoolRadrHII(T)*Y->HII*Rate->Radr_HII + clCoolRadrHeII(T)*Y->HeII*Rate->Radr_HeII + clCoolRadrHeIII(T)*Y->HeIII*Rate->Radr_HeIII) + 
-	              ne*(clCoolLineHI(T)*Y->HI + clCoolLineHeI(T)*Y->HeI + clCoolLineHeII(T)*Y->HeII) +
-	              ne*(cl->R.Cool_Coll_HI*Y->HI*Rate->Coll_HI + cl->R.Cool_Coll_HeI*Y->HeI*Rate->Coll_HeI + cl->R.Cool_Coll_HeII*Y->HeII*Rate->Coll_HeII) + 
-		      LowTCool + Rate->Cool_Metal),
-	     Y->HI*cl->R.Heat_Phot_HI*Rate->Phot_HI + 
-                       Y->HeI*cl->R.Heat_Phot_HeI*Rate->Phot_HeI + 
-                       Y->HeII*cl->R.Heat_Phot_HeII*Rate->Phot_HeII,
-	     0.0,
-	     Rate->Heat_Metal);
-    fclose(cooldebug);
-  }
-#endif
- }
+    clIntegrateEnergyHybrid(cl, clData, Y, E, ExternalHeating, rho, ZMetal, tStep, 0.0, 0.0);
+}
 
 /* Module Interface routines */
 
@@ -2333,7 +2197,7 @@ void CoolTableReadInfo( COOLPARAM *CoolParam, int cntTable, int *nTableColumns, 
 
 void CoolTableRead( COOL *Cool, int nData, void *vData)
 {
-   double *dTableData = vData;
+   double *dTableData = (double *) vData;
    int nTableColumns; 
    int nTableRows;
    int localcntTable = 0;
@@ -2507,5 +2371,3 @@ double CoolHeatingCode(COOL *cl, COOLPARTICLE *cp, double ECode,
     }
 
 #endif /* NOCOOLING */
-
-

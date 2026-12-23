@@ -1,6 +1,8 @@
 /** @file Reductions.cpp
  */
  
+#include <algorithm>
+#include <vector>
 #include "Reductions.h"
 
 #include "OrientedBox.h"
@@ -26,6 +28,32 @@ CkReduction::reducerType dfImageReduction;
 
 CkReduction::reducerType soonestCollReduction;
 CkReduction::reducerType findCollReduction;
+CkReduction::reducerType divBStatsReduction;
+
+#ifdef PUSH_GRAVITY
+CkReduction::reducerType pushGravityReduction;
+/// Push gravity results (layout: nPushFields in TreePiece.cpp).  Per
+/// particle: ax, ay, az, interaction mass and potential are summed, the
+/// maximum inverse dt^2 is kept.  The two trailing values (mass and
+/// number of contributors) are summed.
+static CkReductionMsg *combinePushGravity(int nMsg, CkReductionMsg **msgs) {
+    const int bytes = msgs[0]->getSize();
+    const int count = bytes / sizeof(double);
+    CkAssert(count >= 2 && (count-2)%6 == 0);
+    double *out = static_cast<double *>(msgs[0]->getData());
+    for(int m=1; m<nMsg; ++m) {
+        CkAssert(msgs[m]->getSize() == bytes);
+        const double *in = static_cast<double *>(msgs[m]->getData());
+        for(int i=0; i<count; ++i) {
+            if(i<count-2 && i%6 == 5) {
+                if(in[i] > out[i]) out[i] = in[i];
+            }
+            else out[i] += in[i];
+        }
+    }
+    return CkReductionMsg::buildNew(bytes, out);
+}
+#endif
 
 /// Combine reduction messages to grow a box
 template <typename T>
@@ -178,6 +206,19 @@ CkReductionMsg* singleCollInfo(int nMsg, CkReductionMsg** msgs) {
     return CkReductionMsg::buildNew(sizeof(ColliderInfo), c);
     }
 
+/// The first DIVB_STATS_NMAX doubles by max, the rest by sum
+CkReductionMsg* divBStatsReducer(int nMsg, CkReductionMsg** msgs) {
+    const int n = msgs[0]->getSize()/sizeof(double);
+    std::vector<double> r((const double *)msgs[0]->getData(),
+                          (const double *)msgs[0]->getData() + n);
+    for (int i = 1; i < nMsg; i++) {
+        const double *d = (const double *)msgs[i]->getData();
+        for (int k = 0; k < n; k++)
+            r[k] = (k < DIVB_STATS_NMAX) ? std::max(r[k], d[k]) : r[k] + d[k];
+        }
+    return CkReductionMsg::buildNew(n*sizeof(double), r.data());
+    }
+
 void registerReductions() {
 	growOrientedBox_float = CkReduction::addReducer(boxGrowth<float>);
 	growOrientedBox_double = CkReduction::addReducer(boxGrowth<double>);
@@ -192,6 +233,12 @@ void registerReductions() {
 	dfImageReduction = CkReduction::addReducer(dfImageReducer);
         soonestCollReduction = CkReduction::addReducer(soonestCollInfo);
         findCollReduction = CkReduction::addReducer(singleCollInfo);
+        divBStatsReduction = CkReduction::addReducer(divBStatsReducer);
+#ifdef PUSH_GRAVITY
+        // Streamable: combined as contributions arrive, so a PE holds
+        // only one result vector, not one per TreePiece.
+        pushGravityReduction = CkReduction::addReducer(combinePushGravity, true);
+#endif
 	
 }
 

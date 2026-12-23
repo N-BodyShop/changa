@@ -7,6 +7,7 @@
 #include "config.h"
 #include <string>
 #include <map>
+#include <functional>
 #include <vector>
 #include <algorithm>
 
@@ -39,11 +40,20 @@
 #ifdef CUDA
 #include "cuda_typedef.h"
 #include "hapi.h"
+#ifdef CUDACOOL
+#include "CoolGPU.h"
+#endif
 #endif
 
 #include "keytype.h"
 
 PUPbytes(InDumpFrame);
+// Entry arguments, defined below
+struct KickArgs;
+struct UDotArgs;
+struct DriftArgs;
+struct AdjustArgs;
+struct CoolTimeArgs;
 PUPbytes(COOL);
 PUPbytes(COOLPARAM);
 
@@ -138,6 +148,8 @@ class NewMaxOrder
 
 #include "InOutput.h"
 
+#include "NodeShuffle.h"
+
 #include "ParallelGravity.decl.h"
 
 extern CProxy_Main mainChare;
@@ -146,11 +158,31 @@ extern bool _cache;
 extern int _nocache;
 extern int _cacheLineDepth;
 extern unsigned int _yieldPeriod;
+extern int _nTPReplicas;
 extern DomainsDec domainDecomposition;
 extern double dExtraStore;
+extern int bLBInactiveLoad;
+extern double dLBMoveCost;
+extern double dLBActiveCap;
+extern int bWorkDD;
+extern double dWorkDDCap;
+extern int nWorkDDFloor;
+extern double dWorkDDReserve;
+extern int gravActiveBox;
 extern double dMaxBalance;
 extern double dGlassDamper;
+#ifdef SUPERBUBBLE
+extern int bThermalCondLinear;
+#endif
+extern double dSoftQuadFrac;
+#ifdef ISOR
+extern double dDiskHr;
+extern double dDiskq;
+#endif
 extern int bUseCkLoopPar;
+#ifdef CUDACOOL
+extern int nGpuGasMinParts;
+#endif
 extern GenericTrees useTree;
 extern CProxy_TreePiece treeProxy;
 extern CProxy_Writer writeProxy;
@@ -160,8 +192,13 @@ extern CProxy_ReductionHelper reductionHelperProxy;
 extern CProxy_LvArray lvProxy;	    // Proxy for the liveViz array
 extern CProxy_LvArray smoothProxy;  // Proxy for smooth reduction
 extern CProxy_LvArray gravityProxy; // Proxy for gravity reduction
+extern CProxy_CoolingMgr coolMgrProxy;
+#ifdef PUSH_GRAVITY
+extern CProxy_PushGravityMgr pushGravityMgrProxy;
+#endif
 extern CProxy_TreePiece streamingProxy;
 extern CProxy_DataManager dMProxy;
+extern CProxy_TreePieceReplica tpReplicaProxy;
 extern CProxy_IntraNodeLBManager nodeLBMgrProxy;
 extern unsigned int numTreePieces;
 extern unsigned int particlesPerChare;
@@ -182,6 +219,8 @@ extern CProxy_PEList* PEListProxies[];
 extern const int numPEListProxies;
 #endif
 
+/// Aggregate the domain decomposition particle exchange per node
+extern int bNodeShuffle;
 extern CProxy_CkCacheManager<KeyType> cacheGravPart;
 extern CProxy_CkCacheManager<KeyType> cacheSmoothPart;
 extern CProxy_NodeCache cacheNode;
@@ -203,6 +242,7 @@ extern int tbFlushRequestsUE;
 extern int prefetchDoneUE;
 
 extern int _prefetch;
+extern int _gravPartShare;
 extern int _randChunks;
 extern int _numChunks;
 extern unsigned int bucketSize;
@@ -331,15 +371,132 @@ public:
       nloads(nload), n(npart), nSPH(nsph), nStar(nstar) {}
 };
 
-#ifdef PUSH_GRAVITY
-#include "ckmulticast.h"
 
-struct BucketMsg : public CkMcastBaseMsg, public CMessage_BucketMsg {
-  GenericTreeNode *buckets;
-  int numBuckets;
-  ExternalGravityParticle *particles;
-  int numParticles;
-  int whichTreePiece;
+#ifndef NODE_SHUFFLE_CHUNK_BYTES
+#define NODE_SHUFFLE_CHUNK_BYTES ((size_t)1 << 30)
+#endif
+
+/// @brief One node-to-node share of the domain decomposition particle
+/// exchange, on either side.
+///
+/// Between processes: the bin table and per-phase loads travel as
+/// marshalled arrays and the particle, gas and star data as one byte
+/// buffer (`data`), sent as nocopypost chunks of at most
+/// NODE_SHUFFLE_CHUNK_BYTES each and owned here on the sending side
+/// until every chunk has been sent and on the receiving side until every
+/// destination piece has copied its bins out.  Inside a process:
+/// no buffer; the bins point into the source pieces' own arrays
+/// (selfSources).  TreePieces only ever see this holder.
+struct NodeShuffleBuf {
+    int srcNode;
+    int nBins;
+    int nPart;
+    int nGas;
+    int nStar;
+    int nLoads;
+    /// receiver: bins not yet consumed by their TreePiece
+    int nPending;
+    ShuffleBin *bins;
+    double *loads;
+    unsigned int *parts_per_phase;
+    /// Inter-process: one byte buffer holding particles, then pGas,
+    /// then pStar (each 16-byte aligned), transferred in nChunks()
+    /// nocopypost chunks.  NULL for the intra-process holder.
+    char *data;
+    size_t nBytes;
+    /// chunks whose send (sender) or landing (receiver) is outstanding
+    int nChunksPending;
+    GravityParticle *particles;
+    extraSPHData *pGas;
+    extraStarData *pStar;
+
+    /// Intra-process mode: bins point into the source pieces' own
+    /// arrays (ShuffleBin::srcIndex selects the entry, srcFirst the
+    /// offset).  The arrays are owned here from the handoff in
+    /// TreePiece::fillNodeShuffle until the holder is freed, so the
+    /// particles that stay inside the process are copied once, by the
+    /// destination piece, with no intermediate buffer.
+    struct SelfSource {
+        GravityParticle *particles;
+        extraSPHData *pGas;
+        extraStarData *pStar;
+    };
+    std::vector<SelfSource> selfSources;
+    bool isSelf() const { return !selfSources.empty(); }
+
+    static size_t alignUp(size_t n) { return (n + 15) & ~(size_t)15; }
+    static size_t offGas(int npart) {
+        return alignUp((size_t)npart*sizeof(GravityParticle));
+    }
+    static size_t offStar(int npart, int ngas) {
+        return offGas(npart) + alignUp((size_t)ngas*sizeof(extraSPHData));
+    }
+    /// Size of the owned data buffer; never zero so that it is always a
+    /// valid buffer to send or post.
+    static size_t dataBytes(int npart, int ngas, int nstar) {
+        size_t n = offStar(npart, ngas)
+            + alignUp((size_t)nstar*sizeof(extraStarData));
+        return n > 0 ? n : 16;
+    }
+    /// Chunks of at most NODE_SHUFFLE_CHUNK_BYTES that carry `data`
+    /// (the zero-copy API and InfiniBand messages are limited to 2 GiB)
+    int nChunks() const {
+        return (int)((nBytes + NODE_SHUFFLE_CHUNK_BYTES - 1)
+                     / NODE_SHUFFLE_CHUNK_BYTES);
+    }
+
+    /// Inter-process holder (send or receive side)
+    NodeShuffleBuf(int srcnode, int nbins, int npart, int ngas, int nstar,
+                   int nloads)
+        : srcNode(srcnode), nBins(nbins), nPart(npart), nGas(ngas),
+          nStar(nstar), nLoads(nloads), nPending(0), nChunksPending(0) {
+        bins = new ShuffleBin[nbins > 0 ? nbins : 1];
+        loads = new double[nloads > 0 ? nloads : 1];
+        parts_per_phase = new unsigned int[nloads > 0 ? nloads : 1];
+        nBytes = dataBytes(npart, ngas, nstar);
+        data = new char[nBytes];
+        particles = (GravityParticle *)data;
+        pGas = (extraSPHData *)(data + offGas(npart));
+        pStar = (extraStarData *)(data + offStar(npart, ngas));
+    }
+    /// Intra-process holder: bins and loads only; particle arrays come
+    /// from the nsources local pieces by handoff.
+    NodeShuffleBuf(int srcnode, int nbins, int nloads, int nsources)
+        : srcNode(srcnode), nBins(nbins), nPart(0), nGas(0), nStar(0),
+          nLoads(nloads), nPending(0), data(NULL), nBytes(0),
+          nChunksPending(0), particles(NULL), pGas(NULL), pStar(NULL) {
+        bins = new ShuffleBin[nbins > 0 ? nbins : 1];
+        loads = new double[nloads > 0 ? nloads : 1];
+        parts_per_phase = new unsigned int[nloads > 0 ? nloads : 1];
+        SelfSource none = {NULL, NULL, NULL};
+        selfSources.assign(nsources > 0 ? nsources : 1, none);
+    }
+    ~NodeShuffleBuf() {
+        delete[] bins;
+        delete[] loads;
+        delete[] parts_per_phase;
+        delete[] data;
+        for(size_t i = 0; i < selfSources.size(); i++) {
+            delete[] selfSources[i].particles;
+            delete[] selfSources[i].pGas;
+            delete[] selfSources[i].pStar;
+        }
+    }
+};
+
+#ifdef PUSH_GRAVITY
+/// @brief An active bucket sent for push gravity: the geometry the
+/// opening criterion needs, and its particle range in the sent data.
+/// Plain data only (no tree node with its vtable), so it can cross
+/// processes.
+struct PushBucket {
+  OrientedBox<cosmoType> boundingBox;
+  Vector3D<cosmoType> center;
+  cosmoType soft;
+#ifdef HEXADECAPOLE
+  cosmoType softMin;            ///< smallest particle softening
+#endif
+  int firstParticle, lastParticle;
 };
 #endif
 
@@ -347,6 +504,7 @@ struct BucketMsg : public CkMcastBaseMsg, public CMessage_BucketMsg {
 struct fillGPUMsg: public CMessage_fillGPUMsg {
   int partIndex;
   int nParts;
+  int activeIndex;   ///< this piece's first entry in the active list
 };
 #endif
 
@@ -391,6 +549,149 @@ class CountSetPart
 const int MAXRUNG = 30;
 const int MAXSUBSTEPS = 1 << MAXRUNG;
 const double MAXSUBSTEPS_INV = 1 / (double)MAXSUBSTEPS;
+
+#ifdef CORRPARTITION
+/// CORRPARTITION ball radius fBall (= 2h) of a gas particle: the sphere
+/// that holds nSmooth times its mass at its density fDensity.
+inline double corrPartitionBall(double mass, double fDensity, int nSmooth)
+{
+    const double Rkern = 2.0;
+    const double hfact3 = 3.0*nSmooth*M_1_PI/(Rkern*Rkern*Rkern*4.0);
+    return 2.0*cbrt(mass*hfact3/fDensity);
+}
+
+/// CORRPARTITION evolves the density by continuity, so the SPH step needs no
+/// density pass: the actives' neighbours are marked from positions and balls
+/// alone, and the pre-force pass gives the partition iteration and div v.
+/// The entropy cleaning and the Cullen-Dehnen alpha read the density pass,
+/// so they keep it.
+#if !defined(CORRPARTITION_ENTROPY_CLEANING) && !defined(CULLENALPHA)
+#define CORR_NO_DENSITY_PASS
+#endif
+#endif
+
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+/// The density after dt of drho/dt = -rhoDivv (fDivv_PdV, rho div v):
+/// linear, or, where that would leave no density, the exponential decay at
+/// the starting div v (as uPred backs out of negative energies).
+inline double densityStep(double rho, double rhoDivv, double dt)
+{
+    const double rhoNew = rho - rhoDivv*dt;
+    if (rhoNew > 0.0 || rho <= 0.0) return rhoNew;
+    return rho*exp(-rhoDivv*dt/rho);
+}
+#endif
+
+/// @brief Arguments of a kick (TreePiece::kickParticles)
+struct KickArgs {
+    int iKickRung;
+    int bClosing;
+    int bNeedVPred;
+    int bGasIsothermal;
+    double dKickFac[MAXRUNG+1];
+    double duKick[MAXRUNG+1];
+    double dMaxEnergy;
+    double gammam1;
+    double dThermalCondSatCoeff;
+    double dMultiPhaseMaxTime;
+    double dMultiPhaseMinTemp;
+    double dEvapCoeff;
+    int nSmooth;
+};
+PUPbytes(KickArgs);
+
+/// @brief Arguments of an update of uDot (TreePiece::updateuDotParticles);
+/// activeRung < 0: no update
+struct UDotArgs {
+    int activeRung;
+    int bCool;
+    int bUpdateState;
+    int bAll;
+    int bCkLoop;
+    double duDelta[MAXRUNG+1];
+    double dStartTime[MAXRUNG+1];
+    double gammam1;
+    double dResolveJeans;
+};
+PUPbytes(UDotArgs);
+
+/// @brief Arguments of a drift (TreePiece::drift)
+/// @brief Arguments of the gas pressure (TreePiece::gasPressureRange()):
+/// those of getAdiabaticGasPressure() and getCoolingGasPressure()
+struct GasPressureArgs {
+    int bCooling;       ///< the equation of state of the cooling
+    double gamma;
+    double gammam1;
+    double dTuFac;
+    double dThermalCondCoeff;
+    double dThermalCond2Coeff;
+    double dThermalCondSatCoeff;
+    double dThermalCond2SatCoeff;
+    double dEvapMinTemp;
+    double dtFacCourant;
+    double dResolveJeans;
+};
+PUPbytes(GasPressureArgs);
+
+struct DriftArgs {
+    double dDelta;
+    double dvDelta;
+    double duDelta;
+    double dMaxEnergy;
+    int bNeedVPred;
+    int bGasIsothermal;
+    int nGrowMass;
+    /// > 0 (CORR_NO_DENSITY_PASS, the sweep over all particles of a
+    /// substep, with dBallMaxFac): the sweep also does the all-gas part of
+    /// corrStartSph() for the SPH step that follows, with this nSmooth
+    int nSmoothCorr;
+    /// > 0 (CORR_NO_DENSITY_PASS, the sweep over all particles of a
+    /// substep): the sweep first ends the last SPH step for the gas that
+    /// was no centre of its passes, fBallMax = dBallMaxFac*fBall, and
+    /// clears the flags of the centres
+    double dBallMaxFac;
+    /// With nSmoothCorr: the sweep also sets the gas pressure of the SPH
+    /// step that follows (getGasPressure())
+    int bPressure;
+    GasPressureArgs press;
+    /// A periodic box: the particles that cross its edge stay where the
+    /// drift puts them, up to a quarter period beyond it, so that they
+    /// stay in the buckets of the keys the substep may keep
+    /// (staleKeysOK()); assignKeysBox() wraps them
+    int bDeferWrap;
+};
+PUPbytes(DriftArgs);
+
+/// @brief Arguments of TreePiece::adjust
+struct AdjustArgs {
+    int iKickRung;
+    int bEpsAccStep;
+    int bEpsAccH;
+    int bGravStep;
+    int bSphStep;
+    int bDoGas;
+    double dEta;
+    double dEtaCourant;
+    double dEtauDot;
+    double dDiffCoeff;
+    double dEtaDiffusion;
+    double dDelta;
+    double dAccFac;
+    double dCosmoFac;
+    double dhMinOverSoft;
+    double dResolveJeans;
+    double dFDMDtFac;
+};
+PUPbytes(AdjustArgs);
+
+/// @brief The cooling time an entry sets (DataManager::coolingSetTimeGen;
+/// iGen 0: none)
+struct CoolTimeArgs {
+    int iGen;
+    double z;
+    double dTime;
+};
+PUPbytes(CoolTimeArgs);
 
 /// @brief Given a rung, return the number of substeps in one big step.
 inline int RungToSubsteps(int iRung) {
@@ -445,8 +746,20 @@ inline double PoverRhoFloorJeans(double dResolveJeans, GravityParticle *p)
     return l2*dResolveJeans*p->fDensity;
 }
 
-/// @brief Adiabatic index to use with the Jeans pressure floor.
-const double GAMMA_JEANS = 2.0;
+/// @brief Adiabatic index of the Jeans pressure floor, dlnP/dlnrho of
+/// P = l^2 rho^2 (PoverRhoFloorJeans): 2 when the softening sets l (fixed),
+/// 4/3 when h ~ rho^(-1/3) does.
+inline double gammaJeans(GravityParticle *p)
+{
+#ifdef JEANSSOFTONLY
+    return 2.0;
+#else
+#ifdef JEANSSOFT
+    if (0.25*p->fBall*p->fBall < p->soft*p->soft) return 2.0;
+#endif
+    return 4.0/3.0;
+#endif
+}
 const double GAMMA_NONCOOL = 5.0/3.0;
 
 #include "physconst.h"
@@ -462,6 +775,71 @@ inline double U_FLOOR(const COOL *Cool) {
     return KBOLTZ*T_FLOOR/(MOL_WEIGHT*MHYDR*(Cool->dErgPerGmUnit));
 #endif
 }
+
+/// Sums reduced by TreePiece::calcEnergy(), as in gasoline's pkdCalcEandL.
+enum EnergySum {
+    ES_T, ES_U, ES_EVIR, ES_ETH, ES_EMAG, ES_ECLEAN, ES_S, ES_SE,
+    ES_LX, ES_LY, ES_LZ, ES_LLINX, ES_LLINY, ES_LLINZ,
+    ES_CMX, ES_CMY, ES_CMZ, ES_MWX, ES_MWY, ES_MWZ, ES_RSX, ES_RSY, ES_RSZ,
+    ES_MASS, ES_VDIVB, ES_VSYS, ES_HCROSS, ES_DIVBERR, ES_ALPHA, ES_BETA,
+    ES_B2, ES_RMSMACH, ES_VRMS, ES_RHOGAS, ES_Q1, ES_Q2, ES_E0, ES_Q4,
+    ES_LERRX, ES_LERRY, ES_LERRZ,
+#ifdef MHD_ENERGYDEBUG
+    ES_EDEBUG,	///< debug: energy the divergence cleaning removed (E + EDebug is conserved)
+#endif
+    ES_NSUM
+};
+/// Maxima reduced by TreePiece::calcMaxVals().
+enum EnergyMax {
+    EM_DIVBERR, EM_ALPHA, EM_BETA, EM_RHOGAS, EM_Q1, EM_Q2, EM_E0, EM_Q4,
+    EM_NMAX
+};
+
+#ifdef CUDA
+/// @brief CPU or GPU gravity for each substep, from the measured time of
+/// the gravity phase (gravity and the SPH that overlaps it) on each rung.
+///
+/// A rung runs on its faster path.  The other path is tried again after
+/// nTryMin calls on the rung, then after twice as many calls each time it
+/// stays slower, up to nTryMax; only if it took less than 1.5 times as
+/// long, or the actives changed by more than a factor 2 since its sample.
+/// A path that lost on a rung where both ran is not tried on rungs with at
+/// least twice (CPU) or at most half (GPU) those actives.  The CPU is first
+/// tried on a rung only if the GPU took at most tCpuTryMax there, or the
+/// CPU was faster on a rung with at least half its actives: with many
+/// actives the CPU can be far slower (merger, all active: 225 s against
+/// 14 s on the GPU), and one try costs that once.
+struct GravPathChoice {
+    static const int nTryMin = 4;
+    static const int nTryMax = 64;
+    /// Longest GPU phase time (s) on a rung for a first try of the CPU
+    static constexpr double tCpuTryMax = 1.0;
+    /// Mean phase time per rung and path (0: CPU, 1: GPU); 0: no sample
+    double tMean[MAXRUNG + 1][2] = {};
+    /// Actives of the last sample per rung and path
+    int64_t nAct[MAXRUNG + 1][2] = {};
+    /// Actives of the current call
+    int64_t nActCur = 0;
+    /// The path each rung runs on
+    int iPath[MAXRUNG + 1];
+    /// Calls on the rung since the other path was last tried
+    int nSinceTry[MAXRUNG + 1] = {};
+    /// Calls between tries of the other path
+    int nTry[MAXRUNG + 1];
+    /// The current call tries the other path
+    bool bTry = false;
+    GravPathChoice() {
+        for(int r = 0; r <= MAXRUNG; r++) {
+            iPath[r] = 1;
+            nTry[r] = nTryMin;
+        }
+    }
+    int choose(int iRung, int64_t nActive);
+    void record(int iRung, int iPathUsed, double t);
+    bool lostElsewhere(int iPathTest, int64_t nActive) const;
+    bool cpuWonWith(int64_t nActive) const;
+};
+#endif
 
 /// @brief Overall flow control of the simulation.
 ///
@@ -498,9 +876,15 @@ class Main : public CBase_Main {
 	
 	double dTime;		/* Simulation time */
 	double dTime0;		///< Simulation time at dStep = 0
+	/// Generation, redshift and time of the last cooling time given to
+	/// the processes (coolingTimeGen)
+	int iCoolTimeGen;
+	double dCoolTimeZ;
+	double dCoolTimeT;
 	double dEcosmo;		/* variables for integrating
 				   Lazer-Irvine eq. */
 	double dUOld;
+	double dWexpOld;	/* expansion work at dTimeOld (gasoline) */
 	double dTimeOld;
 	PRM prm;		/* parameter parsing info */
 	Parameters param; /* actual parameters */
@@ -512,8 +896,25 @@ class Main : public CBase_Main {
 	int bDumpFrame;
 	struct DumpFrameContext **df;
 	int bIsRestarting;
+	/// B was loaded from file in physical units and still needs
+	/// converting to the evolved variable (see MHDVariable.h).
+	int bBFieldFromFile;
+	/// The initial doSph() from initSph() is running (static divB cleaning).
+	int bSphStepZero;
+	/// Global steps since the last static divB cleaning (bDivBClean = 2).
+	int iDivBCleanStepCount;
+	/// Smallest cleaning sub-step found by the last static divB cleaning.
+	double dDivBCleanDtMin;
+	/// bMHDFluxCorrect: the net flux sum V B at the first correction, and its time
+	Vector3D<double> vFluxTarget0;
+	double dFluxTargetTime0;
+	int bFluxTargetSet;
         /// SPH Alpha has been read in.
         int bHaveAlpha;
+#ifdef OUTURBDRIVER
+	/// Ornstein-Uhlenbeck turbulence driving sequence (outurb.h)
+	OUTurb *outurb;
+#endif
 	int bChkFirst;		/* alternate between 0 and 1 for checkpoint */
 	double dSimStartTime;   // Start time for entire simulation
 	int iStop;		/* indicate we're stopping the
@@ -590,21 +991,73 @@ public:
 	void waitForGravity(const CkCallback &cb, double startTime,
             int activeRung);
         void advanceBigStep(int);
-        void domainDecomp(int iPhase);
+        void domainDecomp(int iPhase, bool bKeepDomains = false,
+                          int iMaxRung = MAXRUNG);
+        void dropEmptyDomains();
         void loadBalance(int iPhase);
-        void buildTree(int iPhase);
+        void buildTree(int iPhase, bool bReplicas = true);
         void startGravity(const CkCallback& cbGravity, int iActiveRung,
             double *startTime) ;
         void externalForce(int iActiveRung);
+        int coolingTimeGen(double z, double dTimeCool);
+        void coolingSetTime(double z, double dTimeCool);
+        CoolTimeArgs coolTimeArgs();
+        void uDotArgs(int iActiveRung, const double duKick[],
+            const double dStartTime[], int bUpdateState, int bAll,
+            UDotArgs &u);
+        void kickArgs(bool bClosing, int iActiveRung, int nextMaxRung,
+            KickArgs &k, double dStartTime[]);
+        void driftArgs(double dTimeSub, DriftArgs &d);
+        void adjustArgs(int iKickRung, AdjustArgs &a);
+        int adjustResult(int iKickRung, CkReductionMsg *msg, int &iTruncRung);
+        bool fusedSubsteps();
+        void openSubstepFused(int activeRung, int nextMaxRung,
+            int iTruncRung, int &currentStep, int64_t nActive[2],
+            CkReductionMsg *&msgBox);
+        bool staleKeysOK(int activeRung, int64_t nActive);
+#ifdef PUSH_GRAVITY
+        double pushThreshold() const;
+#endif
+        void keepKeys(int iPhase);
+        /// Substeps in a row that kept the keys and order (staleKeysOK())
+        int nStaleKeys = 0;
+        /// Gravity-active count of the last substep on each rung (-1: none
+        /// yet), to guess whether the next substep keeps the keys
+        std::vector<int64_t> nActiveGravLast = std::vector<int64_t>(MAXRUNG + 1, -1);
+#ifdef CUDA
+        GravPathChoice gravPath;
+        /// Path of the gravity call in flight, for waitForGravity() to
+        /// record (-1: not a sample)
+        int iGravPathPending = -1;
+#endif
+        /// The last doSph() density passes set fBall only for the active
+        /// gas and its flagged neighbours (TreePiece::ballMaxChanged())
+        bool bDensityActivesOnly = false;
+        /// The last sweep of the drift did the all-gas part of
+        /// corrStartSph() (DriftArgs::nSmoothCorr), and nothing has changed
+        /// the gas since
+        bool bCorrStartDrifted = false;
+        /// The last doSph() left fBallMax of the gas outside its actives to
+        /// the next drift (DriftArgs::nSmoothCorr)
+        bool bCorrBallMaxPending = false;
+        /// The last sweep of the drift set the gas pressure
+        /// (DriftArgs::bPressure), and nothing has changed the gas since
+        bool bGasPressureDrifted = false;
+        void gasPressureArgs(double dTimePres, GasPressureArgs &a);
+        int closeSubstepFused(int activeRung, int nextMaxRung,
+            const CkCallback &cbGravity, double gravStartTime,
+            int bBallMax, int &iTruncRung);
         void updateuDot(int iActiveRung, const double duKick[],
-            const double dStartTime[], int bUpdateState, int bAll);
+            const double dStartTime[], int bUpdateState, int bAll,
+            int iListRung = -1, double dBallMaxFac = 0.0);
         void kick(bool bClosing, int iActiveRung, int nextMaxRung,
             const CkCallback &cbGravity, double gravStartTime);
         void advanceBigCollStep(int);
 	int adjust(int iKickRung);
 	void rungStats();
-	void countActive(int activeRung);
+	void countActive(int activeRung, bool bPrint = true);
         void emergencyAdjust(int iRung);
+        void limitInitialRungs(int nMaxRung);
 	void starCenterOfMass();
 	void logCollision(double, ColliderInfo*, int);
         void writeCollLog(const char *);
@@ -628,6 +1081,16 @@ public:
 	void growMass(double dTime, double dDelta);
 	void initSph();
 	void initCooling();
+    void initBField();
+#ifdef OUTURBDRIVER
+	void initOuturb();
+	OUTurbSums outurbPass(int iOperation, int iActiveRung, int bUpdateCached,
+			      const Vector3D<double> &vMean,
+			      const Vector3D<double> &aMean);
+	void outurbBeginStep(int bUpdateCached);
+	void outurbAccel(int iActiveRung);
+	void outurbCorrectBulkMotion();
+#endif
     void initLWData();
 	void initStarLog();
 	void initHMStarLog();
@@ -635,7 +1098,17 @@ public:
 	void initCpuMemLog();
 	int ReadASCII(char *extension, int nDataPerLine, double *dDataOut);
         void restartGas();
-	void doSph(int activeRung, int bNeedDensity = 1);
+        SmoothParams *prepareSmoothParams(SmoothParams *params, int nSmooth = 0);
+        int ballSmoothMin(SmoothParams *params, double dfBall2OverSoft2);
+        void ballQueryGate(SmoothParams *params);
+        void markNeighbours(int activeRung, int bGather);
+#ifdef CORR_NO_DENSITY_PASS
+        int markGrownBalls(int activeRung, SmoothParams *pPreForce);
+#endif
+	void doSph(int activeRung, int bNeedDensity = 1, int bBallMax = 1);
+	void getGasPressure();
+	void divBClean();
+	void fluxCorrect();
 	void AGORAfeedbackPreCheck(double dTime, double dDelta, double dTimeToSF);
 #ifdef COLLISION
     void doCollisions(double dTime, double dDelta, int activeRung, int iStep, double dCentMass);
@@ -643,6 +1116,15 @@ public:
 #endif
 	void FormStars(double dTime, double dDelta);
 	void StellarFeedback(double dTime, double dDelta);
+#ifdef SUPERBUBBLE
+	/// Set by StellarFeedback(): doSph() of this substep promotes and
+	/// shares hot gas (promoteHotGas()).
+	bool bPromotePending = false;
+	/// The markHotFeedback() counts of this substep, for promoteHotGas().
+	std::vector<long> nPromoteHot;
+	void markHotGas();
+	void promoteHotGas(int activeRung);
+#endif
 	void outputBlackHoles(double dTime);
 	void SetSink();
 	void FormSinks(double dTime, double dDelta, int iKickRung);
@@ -657,11 +1139,20 @@ public:
 	void liveVizImagePrep(liveVizRequestMsg *msg);
         void doSIDM(double dTime,double dDelta, int activeRung); /* SIDM */
         void restartNSIDM();
+#ifdef FDM
+        void doFDM(int activeRung, int bDensityDone = 0); /* FDM quantum pressure, FDM.cpp */
+        void fdmDensity(int activeRung);
+        void fdmDensitySoftH(int activeRung); /* bFDMSoftH */
+#endif
 };
 
 // jetley
 class MissRecord;
 class State;
+struct SmoothFrontierItem;
+struct BallQueryState;
+/// Kind of the current smooth walk
+enum SmoothWalkKind { SMOOTH_KNN, SMOOTH_RE, SMOOTH_MARK };
 
 ///Remote Cell interaction lists for all tree levels
 typedef struct OffsetNodeStruct
@@ -732,6 +1223,7 @@ struct BucketActiveInfo{
 #endif
 
 class SmoothCompute;
+class SavedNbrLists;
 #include "Compute.h"
 
 #if INTERLIST_VER > 0 && defined CUDA
@@ -774,9 +1266,14 @@ struct NonLocalMomentsClientList {
 
 /// Fundamental structure that holds particle and tree data.
 class TreePiece : public CBase_TreePiece {
+   /// the DataManager reads myShuffleBins for the node-aggregated exchange
+   friend class DataManager;
    // jetley
    friend class PrefetchCompute;
    friend class GravityCompute;
+#ifdef PUSH_GRAVITY
+  friend class PushGravityMgr;
+#endif
    friend class SmoothCompute;
    friend class KNearestSmoothCompute;
    friend class ReSmoothCompute;
@@ -793,6 +1290,7 @@ class TreePiece : public CBase_TreePiece {
 
    friend class RemoteTreeBuilder; 
    friend class LocalTreeBuilder; 
+	 friend class TreePieceReplica;
 
    /// @brief Walk for gravity prefetch
    TreeWalk *sTopDown;
@@ -804,7 +1302,13 @@ class TreePiece : public CBase_TreePiece {
 #endif
    Compute *sGravity, *sPrefetch;
    SmoothCompute *sSmooth;
-   
+   /// neighbour lists saved by a ReSmooth walk (SmoothParams::iNbrs)
+   SavedNbrLists *savedNbrs = NULL;
+   /// wall time of this piece's particles in ReSmooths over saved lists
+   /// that the PEs of the process shared, not yet in its load
+   /// (divBCleanStep() adds it)
+   double dSavedReplayLoad = 0.0;
+
    Opt *sLocal, *sRemote, *sPref;
    Opt *optSmooth;
 
@@ -824,37 +1328,33 @@ class TreePiece : public CBase_TreePiece {
    
    /// number of active particles on the last active rung for load balancing
    unsigned int nPrevActiveParts;
+   /// The load of the phase since the last load balancing is saved
+   /// (populateSavedPhaseData() at the DD); otherwise startlb() saves it.
+   bool bPhaseLoadSaved = false;
    std::vector<double> savedPhaseLoad;
    std::vector<unsigned int> savedPhaseParticle;
    /// temporary accumulator for phase load information during domain decomposition
    std::vector<double> savedPhaseLoadTmp;
    /// temporary accumulator for phase particle counts during domain decomposition
    std::vector<unsigned int> savedPhaseParticleTmp;
+   /// Work-weighted Oct decomposition (bWorkDD): ddWeightPrefix[k] is the
+   /// summed work weight of myParticles[1..k] (computeDDWeights()).
+   std::vector<int64_t> ddWeightPrefix;
 
    int memWithCache, memPostCache;  // store memory usage.
    int nNodeCacheEntries, nPartCacheEntries;  // store memory usage.
 
 #ifdef PUSH_GRAVITY
    bool doMerge;
-   bool createdSpanningTree;
-   CProxySection_TreePiece allTreePieceSection;
-   CkVec<GravityParticle> foreignParticles;
-   CkVec<double> foreignParticleAccelerations;
-
-   map<int,CkSectionInfo> cookieJar;
-  
-   BucketMsg *createBucketMsg();
-   void unpackBuckets(BucketMsg *, GenericTreeNode *&foreignBuckets, int &numForeignBuckets);
-   void calculateForces(GenericTreeNode *foreignBuckets, int numForeignBuckets);
-
+   /// Indices of the active particles sent, in the order they were sent
+   std::vector<int> pushTargets;
 #endif
 
  public:
 
 #ifdef PUSH_GRAVITY
-  void startPushGravity(int am, double myTheta);
-  void recvPushBuckets(BucketMsg *);
-  void recvPushAccelerations(CkReductionMsg *);
+  void startPushGravity(int am, double myTheta, const CkCallback &cb);
+  void recvPushSlice(double totalMass, double nContrib, int n, double *values);
 #endif
 
 #if COSMO_PRINT_BK > 1
@@ -940,7 +1440,7 @@ class TreePiece : public CBase_TreePiece {
         	return numBuckets;
         }
 
-        int getActiveRung(){ return activeRung; }
+        int getActiveRung(){ return gravActiveRung; }
         // returns either all particles or only active particles,
         // depending on fraction of active particles to their
         // total count.
@@ -963,7 +1463,7 @@ class TreePiece : public CBase_TreePiece {
         }
 
         bool isActive(int partNum){
-          return myParticles[partNum].rung >= activeRung;
+          return myParticles[partNum].rung >= gravActiveRung;
         }
 
         void clearMarkedBuckets(CkVec<GenericTreeNode *> &markedBuckets);
@@ -1007,9 +1507,7 @@ class TreePiece : public CBase_TreePiece {
 #endif
 	/// \brief convert a key to a node using the nodeLookupTable
 	inline GenericTreeNode *keyToNode(const Tree::NodeKey k){
-          NodeLookupType::iterator iter = nodeLookupTable.find(k);
-          if (iter != nodeLookupTable.end()) return iter->second;
-          else return NULL;
+          return nodeLookupTable.find(k);
         }
 
         GenericTreeNode *getBucket(int i){
@@ -1049,10 +1547,79 @@ private:
 	/// Array with the particles in this chare
 	GravityParticle* myParticles;
   int nbor_msgs_count_;
+	/// Particles held when the last re-sort into the old domains began
+	int nPartBeforeResort;
 	/// Actual storage in the above array
 	int nStore;
         /// Accelerations are initialized
         bool bBucketsInited;
+        /// The rungs (and particle types) of the buckets in bucketList,
+        /// from the tree build, still bound those of their particles:
+        /// loops over particles on a rung and above may skip the buckets
+        /// below it.  Set by the tree build, raised with the rungs by
+        /// adjust() and emergencyAdjust(), cleared by deleteTree() and by
+        /// anything else that raises rungs.
+        bool bRungBounds;
+        /// The particle types of the buckets are still those of the tree
+        /// build: no smooth pass has set flags since.
+        bool bBucketTypes;
+        /// Upper bound of the rungs of all particles of this piece, -1 if
+        /// unknown.  Set by drift() and by the tree build, raised like the
+        /// bucket rungs, cleared by deleteTree().
+        int iRungBound;
+        /// Whether no particle of this piece can be on rung iRung or above.
+        bool noRungAtOrAbove(int iRung) const {
+            return iRungBound >= 0 && iRungBound < iRung;
+        }
+        /// Calls f(first, last, node) for the ranges of myParticles that
+        /// may hold particles on rung iRung or above: while the bucket
+        /// rungs are valid, the buckets (node) that reach iRung, else all
+        /// particles (node NULL).
+        template <typename F> void forRungRanges(int iRung, F f) {
+            if(noRungAtOrAbove(iRung))
+                return;
+            if(!bRungBounds) {
+                if(myNumParticles > 0)
+                    f(1, (int)myNumParticles, (GenericTreeNode *)NULL);
+                return;
+            }
+            for(unsigned int j = 0; j < numBuckets; ++j) {
+                GenericTreeNode *node = bucketList[j];
+                if(node->rungs >= iRung)
+                    f(node->firstParticle, node->lastParticle, node);
+            }
+        }
+        /// Calls f(first, last, node) for the ranges of myParticles that
+        /// may hold gas: while the tree is valid, the buckets (node) with
+        /// gas, else all particles (node NULL).
+        template <typename F> void forGasRanges(F f) {
+            if(!bRungBounds) {
+                if(myNumParticles > 0)
+                    f(1, (int)myNumParticles, (GenericTreeNode *)NULL);
+                return;
+            }
+            for(unsigned int j = 0; j < numBuckets; ++j) {
+                GenericTreeNode *node = bucketList[j];
+                if(node->nSPH > 0)
+                    f(node->firstParticle, node->lastParticle, node);
+            }
+        }
+        /// After the rungs of the particles of a bucket changed: the
+        /// bucket's rung bound and the piece's.
+        void raiseRungBounds(GenericTreeNode *node, int iRung) {
+            if(node != NULL && iRung > node->rungs)
+                node->rungs = iRung;
+            if(iRungBound >= 0 && iRung > iRungBound)
+                iRungBound = iRung;
+        }
+        /// Something raised rungs without updating the bounds.
+        void clearRungBounds() {
+            bRungBounds = false;
+            bBucketTypes = false;
+            iRungBound = -1;
+            bNbrFlagRecord = false;
+            bGeoFlagRecord = false;
+        }
 
   // Temporary location to hold the particles that have come from outside this
   // TreePiece. This is used in the case where we migrate the particles and
@@ -1060,7 +1627,15 @@ private:
 	std::vector<GravityParticle> myTmpShuffleParticle;
 	std::vector<extraSPHData> myTmpShuffleSphParticle;
 	std::vector<extraStarData> myTmpShuffleStarParticle;
-  ParticleShuffleMsg* myShuffleMsg;
+  /// In that case the particles that stay in this TreePiece,
+  /// myParticles[keepBegin, keepEnd), are not copied out and back:
+  /// they and their gas and star data stay where they are (keepEnd ==
+  /// 0: none stay).  keepNGas and keepNStar count their gas and star
+  /// particles; keepLoads and keepPartsPerPhase are their share of the
+  /// phase loads, as phaseLoadsOut() gives it.
+  int keepBegin, keepEnd, keepNGas, keepNStar;
+  std::vector<double> keepLoads;
+  std::vector<unsigned int> keepPartsPerPhase;
 	/// Number of particles in my tree.  Can be different from
 	/// myNumParticles when particles are created.
 	int myTreeParticles;
@@ -1111,6 +1686,18 @@ private:
         /// change the TreePiece particles before the one belonging to someone
         /// else have been sent out
         bool incomingParticlesSelf;
+        /// Node-aggregated exchange (bNodeShuffle): my outgoing bins,
+        /// one per destination TreePiece, computed in
+        /// computeShuffleBins() and copied into the DataManager's node
+        /// messages in fillNodeShuffle().
+        std::vector<ShuffleBin> myShuffleBins;
+        /// Per-phase loads of the outgoing bins (ShuffleBin::iLoad indexes it)
+        std::vector<double> myShuffleLoads;
+        /// Per-phase particle counts of the outgoing bins
+        std::vector<unsigned int> myShuffleParts;
+        /// Incoming bins: (node message, bin index), held until all
+        /// my particles have arrived.
+        std::vector<std::pair<NodeShuffleBuf *, int> > incomingNodeBins;
 
 	/// holds the total mass of the current TreePiece
 	double piecemass;
@@ -1147,6 +1734,8 @@ private:
 	GenericTreeNode* root;
 	/// pool of memory to hold TreeNodes: makes allocation more efficient.
 	NodePool *pTreeNodes;
+	/// pool of the deleted tree, kept for the next tree build
+	NodePool *pNodePoolSpare;
 
 	typedef std::map<NodeKey, CkVec<int>* >   MomentRequestType;
 	/// Keep track of the requests for remote moments not yet satisfied.
@@ -1158,8 +1747,12 @@ private:
 	//double theta; -- moved as readonly
 	/// Opening angle - monopole
 	//double thetaMono; -- moved as readonly
-        /// The current active mask for force computation in multistepping
+        /// The active rung of the smooth pass in flight
         int activeRung;
+        /// The active rung of the gravity walk in flight.  Separate from
+        /// activeRung: with bConcurrentSph the smooth passes overlap
+        /// gravity, and some (the hot gas promotion) walk all rungs.
+        int gravActiveRung;
 
 	/// Whether the GPU or CPU is to be used on the current gravity substep
        int bUseCpu;
@@ -1178,6 +1771,10 @@ public:
 
 private:
 	int bGasCooling;
+	/// The gas the uDot updates of a fused substep can update: the gas with
+	/// rung >= uDotCandRung when the closing uDot listed it (< 0: no list)
+	std::vector<int> uDotCand;
+	int uDotCandRung;
 #ifndef COOLING_NONE
 	clDerivsData *CoolData;
 #endif
@@ -1185,7 +1782,24 @@ private:
         std::vector<int> iSeTab;
 
 	/// Map between Keys and TreeNodes, used to get a node from a key
-	NodeLookupType nodeLookupTable;
+	NodeKeyTable nodeLookupTable;
+	/// Split points of the last tree build, replayed by the next build
+	/// when the keys and order were kept (keepKeysNoSort()); not pupped
+	SplitHints splitHints;
+	/// keepKeysNoSort() ran since the last tree build
+	bool bKeysKept = false;
+	/// The drift of a substep that may keep its keys (openSubstep() with
+	/// buildTree 2) waits for the tree build: the local tree builder
+	/// drifts each bucket just before its box and moments, so one sweep
+	/// reads the particles instead of two.  When Main assigns new keys
+	/// instead, driftDeferred() runs it first.  Pupped: a piece may
+	/// migrate before the build.
+	bool bDriftPending = false;
+	bool bDriftPendingFirst = false;
+	DriftArgs driftPend, driftPendFirst;
+	int iDriftPendHalfRung = -1;
+	int nDriftPendDone = 0;   ///< particles the tree build drifted
+	void setActiveBoxes(GenericTreeNode *node, int rung);
 
 	/// Number of nodes still missing before starting the real computation
 	//u_int64_t prefetchWaiting;
@@ -1278,6 +1892,9 @@ private:
   int phase;
 
   double myTotalMass;
+	CkCallback cbrepl;
+	int acks_count;
+
 
  #if INTERLIST_VER > 0
 
@@ -1303,7 +1920,7 @@ private:
   void quiescence();
   /*END DEBUGGING */
 
-  NodeLookupType &getNodeLookupTable() {
+  NodeKeyTable &getNodeLookupTable() {
 	  return nodeLookupTable;
   }
 
@@ -1311,10 +1928,20 @@ private:
 	  return nodeLookupTable.size();
   }
 
+  /// The node pool for a new tree: the one of the last deleted tree if any
+  NodePool *takeNodePool() {
+    NodePool *pool = pNodePoolSpare;
+    pNodePoolSpare = NULL;
+    return pool != NULL ? pool : new NodePool;
+  }
+
   /// delete treenodes if allocated
   void deleteTree() {
+    clearRungBounds();
     if(pTreeNodes != NULL) {
-        delete pTreeNodes;
+        pTreeNodes->reset();
+        delete pNodePoolSpare;
+        pNodePoolSpare = pTreeNodes;
         pTreeNodes = NULL;
         root = NULL;
         nodeLookupTable.clear();
@@ -1350,9 +1977,65 @@ private:
 	template <class Tsmooth>
 	void initBucketsSmooth(Tsmooth tSmooth);
 	void smoothNextBucket();
+	/// True if the bucket has a particle active in the current smooth
+	bool bucketSmoothActive(int iBucket);
+	/// The range of particle indices of the buckets with particles
+	/// active in the current smooth (iLast < iFirst if none)
+	void smoothActiveRange(int &iFirst, int &iLast);
+	bool smoothReachesRemote(SmoothParams *params);
+	int smoothWalkPriority(SmoothParams *params);
+	/// Particles active in the current smooth, per bucket; counted by
+	/// initBucketsSmooth() so that inactive buckets cost no particle loops
+	std::vector<int> bucketNSmoothActive;
+	/// Per bucket, whether it may hold a particle flagged TYPE_NbrOfACTIVE:
+	/// recorded by the set-up of a smooth whose params bNbrFlagActive(),
+	/// valid (bNbrFlagRecord) until a smooth of other params starts or
+	/// clearRungBounds()
+	std::vector<char> bucketNbrFlagged;
+	bool bNbrFlagRecord;
+	/// Per bucket, whether markActivesLocal() found it within reach of an
+	/// active (its box meets an active's ball, or it got an inverse mark):
+	/// a superset of the buckets that the actives pass and the marking
+	/// flagged.  The next recording smooth set-up uses it in place of the
+	/// scan of every particle (bGeoFlagRecord), once.
+	std::vector<char> bucketGeoFlagged;
+	bool bGeoFlagRecord = false;
 	void reSmoothNextBucket();
+	void reSmoothBucketSetup(int iBucket);
 	void markSmoothNextBucket();
 	void smoothBucketComputation();
+	void smoothWalkBucket(TreeWalk *tw, State *state, int iBucket);
+	/// Kind of the current smooth walk (SmoothWalkKind)
+	int iSmoothKind;
+	/// SmoothParams::iCountTypeAfter() of the running re-smooth.
+	int iSmoothCountType = 0;
+	/// The particles of iSmoothCountType are flagged TYPE_NbrOfACTIVE
+	bool bSmoothCountFlagged = false;
+	void contributeSmoothDone(const CkCallback &cb);
+	bool smoothShareBatch(int iKind);
+	/// The ball query of the current ReSmooth pass (ballQueryStart());
+	/// NULL if this piece sent none
+	BallQueryState *bq = NULL;
+	/// Ball queries this piece has sent
+	int iBallQuerySeq = 0;
+	void ballQueryStart();
+	bool ballQueryRemote(GenericTreeNode *node, int reqID,
+			     std::vector<int> &nodes);
+	void ballQuerySend(const int *nodes, int n, int iStat);
+	void ballQueryDone();
+	bool ballQueryCheck(int iBucket);
+	bool ballQueryWriteback();
+	void smoothBucketShared(int iKind, int iBucket,
+				std::vector<SmoothFrontierItem> *frontier);
+	template <class TCompute, class TWalk>
+	void smoothBucketSharedT(int iBucket,
+				 std::vector<SmoothFrontierItem> *frontier,
+				 bool bWalkDone);
+	void smoothFrontierResume(const SmoothFrontierItem &f);
+	void smoothFinishBucket(int iKind, int iBucket);
+	void smoothSetupBarrier();
+	void smoothSetupDone();
+	void smoothIdleDone();
 	/** @brief Start the treewalk for the next bucket among those belonging
 	 * to me. The buckets are simply ordered in a vector.
 	 */
@@ -1374,8 +2057,11 @@ public:
 	  dm = NULL;
 	  foundLB = Null; 
 	  iterationNo=0;
+	  activeRung = 0;
+	  gravActiveRung = 0;
 	  usesAtSync = true;
 	  pTreeNodes = NULL;
+	  pNodePoolSpare = NULL;
 	  bucketReqs=NULL;
 	  nCacheAccesses = 0;
 	  memWithCache = 0;
@@ -1425,25 +2111,27 @@ public:
           incomingParticlesMsg.clear();
           incomingParticlesArrived = 0;
           incomingParticlesSelf = false;
+          keepBegin = keepEnd = keepNGas = keepNStar = 0;
+          incomingNodeBins.clear();
 
           myParticles = NULL;
           mySPHParticles = NULL;
           myStarParticles = NULL;
 	  myNumParticles = myNumSPH = myNumStar = 0;
           myNumActiveParticles = 0;
+          numBuckets = 0;
 	  nStore = nStoreSPH = nStoreStar = 0;
           bBucketsInited = false;
+          clearRungBounds();
 	  myTreeParticles = -1;
 	  orbBoundaries.clear();
 	  boxes = NULL;
 	  splitDims = NULL;
 	  bGasCooling = 0;
-
-#ifdef PUSH_GRAVITY
-          createdSpanningTree = false;
-#endif
+	  uDotCandRung = -1;
 
           localTreeBuildComplete = false;
+          bProcMoments = false;
 	}
 
     TreePiece(CkMigrateMessage* m): pieces(thisArrayID) {
@@ -1462,6 +2150,7 @@ public:
 	  prefetchRoots = NULL;
 	  root = NULL;
 	  pTreeNodes = NULL;
+	  pNodePoolSpare = NULL;
 
       sTopDown = 0;
 	  sGravity = NULL;
@@ -1474,18 +2163,23 @@ public:
           incomingParticlesMsg.clear();
           incomingParticlesArrived = 0;
           incomingParticlesSelf = false;
+          keepBegin = keepEnd = keepNGas = keepNStar = 0;
+          incomingNodeBins.clear();
 
 	  nodeInterRemote = NULL;
           particleInterRemote = NULL;
+	  uDotCandRung = -1;
 
 	  orbBoundaries.clear();
 	  boxes = NULL;
 	  splitDims = NULL;
           bBucketsInited = false;
+          clearRungBounds();
 	  myTreeParticles = -1;
 
 
           localTreeBuildComplete = false;
+          bProcMoments = false;
 	}
 
         private:
@@ -1509,6 +2203,7 @@ public:
 	  delete[] bucketReqs;
 
 	  deleteTree();
+	  delete pNodePoolSpare;
 
 	  if(boxes!= NULL ) delete[] boxes;
 	  if(splitDims != NULL) delete[] splitDims;
@@ -1565,11 +2260,32 @@ public:
         void resetObjectLoad(const CkCallback& cb);
 	// Assign keys after loading tipsy file and finding Bounding box
 	void assignKeys(CkReductionMsg* m);
-	void evaluateBoundaries(SFC::Key* keys, const int n, int isRefine, const CkCallback& cb);
+	void assignKeysBox(const OrientedBox<float> &box, const CkCallback &cb);
+	void wrapDeferred();
+	/// @brief r into the periodic box, by at most one period per dimension
+	void wrapIntoBox(Vector3D<cosmoType> &r) {
+	    for(int j = 0; j < 3; j++) {
+	        if(r[j] >= 0.5*fPeriod[j]) {
+	            r[j] -= fPeriod[j];
+	        }
+	        if(r[j] < -0.5*fPeriod[j]) {
+	            r[j] += fPeriod[j];
+	        }
+	    }
+	}
+	void keepKeysNoSort(const CkCallback &cb);
+	void sortParticlesByKey();
+	void evaluateBoundaries(SFC::Key* keys, const int n, int isRefine, int maxRung, const CkCallback& cb);
 	void unshuffleParticles(CkReductionMsg* m);
 	void acceptSortedParticles(ParticleShuffleMsg *);
+	void computeShuffleBins();
+	void fillNodeShuffle();
+	void acceptNodeShuffleBin(intptr_t bufAddr, int iBin);
+	void checkNodeShuffleComplete();
+	void finishSortedParticles();
   void shuffleAfterQD();
   void unshuffleParticlesWoDD(const CkCallback& cb);
+  void updatePlace(const CkCallback& cb);
   void acceptSortedParticlesFromOther(ParticleShuffleMsg *);
   void setNumExpectedNeighborMsgs();
 
@@ -1590,10 +2306,38 @@ public:
   void kick(int iKickRung, double dDelta[MAXRUNG+1], int bClosing,
 	    int bNeedVPred, int bGasIsothermal, double dMaxEnergy, double duDelta[MAXRUNG+1],
         double gammam1, double dThermalCondSatCoeff,
-        double dMultiPhaseMaxTime, double dMultiPhaseMinTemp, double dEvapCoeff, const CkCallback& cb);
+        double dMultiPhaseMaxTime, double dMultiPhaseMinTemp, double dEvapCoeff,
+        int nSmooth, const CkCallback& cb);
+  void kickParticles(int iKickRung, const double dDelta[MAXRUNG+1],
+        int bClosing, int bNeedVPred, int bGasIsothermal, double dMaxEnergy,
+        const double duDelta[MAXRUNG+1], double gammam1,
+        double dThermalCondSatCoeff, double dMultiPhaseMaxTime,
+        double dMultiPhaseMinTemp, double dEvapCoeff, int nSmooth);
   void drift(double dDelta, int bNeedVPred, int bGasIsothermal, double dvDelta,
              double duDelta, int nGrowMass, bool buildTree, double dMaxEnergy,
 	     const CkCallback& cb);
+  void closeSubstep(const KickArgs &kickA, const UDotArgs &uDotA,
+                    const CoolTimeArgs &cool, int iEmergRung,
+                    double dEmergDelta, double dEmergThresh,
+                    const AdjustArgs &adjA, const CkCallback &cbAdjust,
+                    const CkCallback &cbEmerg);
+  void driftParticle(GravityParticle *p, const DriftArgs &d);
+  void driftRange(int iFirst, int iLast, const DriftArgs &d,
+                  const DriftArgs *dFirst, int iHalfRung,
+                  OrientedBox<float> &box, int &iMaxRung);
+  void driftAll(const DriftArgs &d, const DriftArgs *dFirst, int iHalfRung,
+                int buildTree, const CkCallback& cb);
+  void driftSweep(const DriftArgs &d, const DriftArgs *dFirst, int iHalfRung,
+                  OrientedBox<float> &box, int &iMaxRung);
+  void driftDeferred(const CkCallback &cb);
+  void driftPendingBucket(int iFirst, int iLast);
+  void driftPendingDone();
+  void driftHalfGas(const DriftArgs &d, int iHalfRung);
+  void openSubstep(int iTruncRung, const CoolTimeArgs &cool,
+                   const UDotArgs &uDotA, int bKick, const KickArgs &kickA,
+                   const DriftArgs &driftA, int iHalf, int iHalfRung,
+                   const DriftArgs &driftB, int bBuildTree, int iCountRung,
+                   const CkCallback &cb, const CkCallback &cbCount);
   void initAccel(int iKickRung, const CkCallback& cb);
 #ifdef COOLING_MOLECULARH
   void distribLymanWerner(const CkCallback& cb);
@@ -1608,15 +2352,30 @@ public:
  */
   void externalForce(int activeRung, const ExternalForce& exForce, int bKepStep,
                        const CkCallback& cb);
+#ifdef OUTURBDRIVER
+/**
+ * @brief One turbulence driving pass over the gas (outurb.cpp)
+ * @param iOperation OUTURB_OP_* operation
+ * @param forcing Driving field at the current OU update
+ * @param iActiveRung Rung (and higher) of the force calculation
+ * @param bUpdateCached Swap the stored sample in the accelerations
+ * @param vMean, aMean Velocity and acceleration to subtract
+ * @param cb Callback for the OUTurbSums reduction
+ */
+  void outurbPass(int iOperation, const OUTurbForcing& forcing,
+                  int iActiveRung, int bUpdateCached,
+                  Vector3D<double> vMean, Vector3D<double> aMean,
+                  const CkCallback& cb);
+#endif
 
 /**
  * Adjust timesteps of active particles.
  * @param iKickRung The rung we are on.
  * @param bEpsAccStep Use sqrt(eps/acc) timestepping
+ * @param bEpsAccH Gas: use h alone instead of min(h, eps) in it
  * @param bGravStep Use sqrt(r^3/GM) timestepping
  * @param bKepStep Use stepping based on peri distance to central star
  * @param bSphStep Use Courant condition
- * @param bViscosityLimitdt Use viscosity in Courant condition
  * @param dEta Factor to use in determing timestep
  * @param dEtaCourant Courant factor to use in determing timestep
  * @param dEtauDot Factor to use in uDot based timestep
@@ -1631,23 +2390,25 @@ public:
  * @param cb Callback function reduces currrent maximum rung
  */
 #ifdef COLLISION
-  void adjust(int iKickRung, int bCollStep, int bEpsAccStep,
+  void adjust(int iKickRung, int bCollStep, int bEpsAccStep, int bEpsAccH,
           int bGravStep, int bKepStep, int bSphStep,
-          int bViscosityLimitdt, double dEta, double dEtaCourant,
+          double dEta, double dEtaCourant,
           double dEtauDot, double dDiffCoeff, double dEtaDiffusion,
           double dDelta, double dAccFac,
           double dCosmoFac, double dhMinOverSoft,
                   double dResolveJeans,
+	      double dFDMDtFac,
 	      int bDoGas,
 	      const CkCallback& cb);
 #else
-  void adjust(int iKickRung, int bEpsAccStep,
+  void adjust(int iKickRung, int bEpsAccStep, int bEpsAccH,
           int bGravStep, int bSphStep,
-          int bViscosityLimitdt, double dEta, double dEtaCourant,
+          double dEta, double dEtaCourant,
           double dEtauDot, double dDiffCoeff, double dEtaDiffusion,
           double dDelta, double dAccFac,
           double dCosmoFac, double dhMinOverSoft,
                   double dResolveJeans,
+	      double dFDMDtFac,
 	      int bDoGas,
 	      const CkCallback& cb);
 #endif
@@ -1657,8 +2418,11 @@ public:
    * @param cb callback.
    */
   void truncateRung(int iCurrMaxRung, const CkCallback& cb);
+  void truncateRungParticles(int iCurrMaxRung);
+  void SingleStep(int iCurrMaxRung, int iKickRung, const CkCallback &cb);
   void rungStats(const CkCallback& cb);
   void countActive(int activeRung, const CkCallback& cb);
+  void countActiveParticles(int activeRung, int64_t nActive[2]);
   /// @brief count total number of particles of given type
   void countType(int iType, const CkCallback& cb);
   void outputBlackHoles(const std::string& pszFileName, double dvFac,
@@ -1672,8 +2436,11 @@ public:
 		 const CkCallback &cb);
   void emergencyAdjust(int iRung, double dDelta, double dDeltaThresh,
 		       const CkCallback &cb);
+  int emergencyAdjustParticles(int iRung, double dDelta, double dDeltaThresh);
   void assignDomain(const CkCallback& cb);
   void starCenterOfMass(const CkCallback& cb);
+  void calcMaxVals(const CkCallback& cb);
+  void calcMinVals(const CkCallback& cb);
   void calcEnergy(const CkCallback& cb);
   /// add new particle
   void newParticle(GravityParticle *p);
@@ -1693,19 +2460,62 @@ public:
 	void growMass(int nGrowMass, double dDeltaM, const CkCallback& cb);
 	void InitEnergy(double dTuFac, double z, double dTime, double gammam1,
 			const CkCallback& cb);
+    void InitBFieldOverRho(const CkCallback& cb);
+    void updatefBall(int nSmooth, double gamma, int bStarting, int bFlagged, const CkCallback& cb);
+    void updatefDensityQ(const CkCallback& cb);
+    void restoreCorrDensity(int nSmooth, const CkCallback& cb);
+    void corrStartSph(int nSmooth, int activeRung, int bActivesOnly, double dBallMaxFac, int bDrifted, const CkCallback& cb);
+    void divBCleanStep(int activeRung, double dt, int iWhat, const CkCallback& cb);
+    void divBCleanStepLocal(int activeRung, double dt, int iWhat);
+    void divBCleanStats(int activeRung, double dtFacCourant, int iWhat,
+                        double dArg, const CkCallback& cb);
+#ifdef FDM
+    void fdmHPrep(int bAll, double dFac, const CkCallback& cb);
+    void fdmSoftH(const CkCallback& cb);
+#endif
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+    void entropyMeanContrib(const CkCallback& cb);
+    void applyEntropyMean(double mean, const CkCallback& cb);
+#endif
+#ifdef MHD
+    void fluxSumContrib(const CkCallback& cb);
+    void applyFluxShift(double dBx, double dBy, double dBz, int iWeight, const CkCallback& cb);
+#endif
 	void updateuDot(int activeRung, double duDelta[MAXRUNG+1],
-			double dStartTime[MAXRUNG+1], int bCool, int bAll,
-			int bUpdateState, double gammam1, double dResolveJeans, const CkCallback& cb);
+			double dStartTime[MAXRUNG+1], int iCoolGen, double dCoolZ,
+			double dCoolTime, int bCool, int bAll,
+			int bUpdateState, double gammam1, double dResolveJeans,
+			int bCkLoop, int iListRung, double dBallMaxFac,
+			const CkCallback& cb);
+	bool updateuDotParticles(int activeRung, const double duDelta[MAXRUNG+1],
+			const double dStartTime[MAXRUNG+1], int bCool,
+			int bUpdateState, int bAll, double gammam1,
+			double dResolveJeans, int bCkLoop, int iListRung,
+			const std::function<void()> &rest);
 	void ballMax(int activeRung, double dFac, const CkCallback& cb);
-	void sphViscosityLimiter(int bOn, int activeRung, const CkCallback& cb);
+	void ballMaxParticles(double dhFac);
+	void ballMaxChanged(double dhFac, int iActiveRung);
+    void adiabaticGasPressureRange(int iFirst, int iLast, double gamma, double gammam1, double dTuFac, double dThermalCondCoeff,
+        double dThermalCond2Coeff, double dThermalCondSatCoeff, double dThermalCond2SatCoeff,
+        double dEvapMinTemp, double dtFacCourant, double dResolveJeans);
+    void gasPressureRange(int iFirst, int iLast, const GasPressureArgs &a);
+#ifdef CORR_LIST_CHECK
+    /// The drift set the gas pressure: the next pressure call compares
+    bool bPressureDriftCheck = false;
+#endif
     void getAdiabaticGasPressure(double gamma, double gammam1, double dTuFac, double dThermalCondCoeff,
         double dThermalCond2Coeff, double dThermalCondSatCoeff, double dThermalCond2SatCoeff,
-        double dEvapMinTemp, double dDtCourantFac, double dResolveJeans, const CkCallback &cb);
+        double dEvapMinTemp, double dDtCourantFac, double dResolveJeans,
+        const CkCallback &cb);
     void getCoolingGasPressure(double gamma, double gammam1, double dThermalCondCoeff,
         double dThermalCond2Coeff, double dThermalCondSatCoeff, double dThermalCond2SatCoeff,
-        double dEvapMinTemp, double dDtCourantFac, double dResolveJeans, const CkCallback &cb);
+        double dEvapMinTemp, double dDtCourantFac, double dResolveJeans,
+        const CkCallback &cb);
 #ifdef SPLITGAS
 	void SplitGas(double dInitGasMass, const CkCallback& cb);
+#endif
+#ifdef SUPERBUBBLE
+	void markHotFeedback(double dEvapMinTemp, double dTime, const CkCallback& cb);
 #endif
 	inline COOL* Cool() {return dm->Cool;}
     inline LWDATA* LWData() {return dm->LWData;}
@@ -1716,7 +2526,7 @@ public:
 	void flushStarLog(const CkCallback& cb);
 	void flushHMStarLog(const CkCallback& cb);
     void Feedback(const Fdbk &fb, double dTime, double dDelta,
-               const CkCallback& cb);
+               int bCkLoop, const CkCallback& cb);
 	void massMetalsEnergyCheck(int bPreDist, const CkCallback& cb);
 #ifdef COLLISION
     void delEjected(double dDelDist, const CkCallback& cb);
@@ -1765,8 +2575,9 @@ public:
 	bool sendFillReqNodeWhenNull(CkCacheRequestMsg<KeyType> *msg);
 	/// Request the moments for this node.
 	void requestRemoteMoments(const Tree::NodeKey key, int sender);
+	bool serveRemoteMomentsShared(const Tree::NodeKey key, int sender);
 	void receiveRemoteMoments(const Tree::NodeKey key, Tree::NodeType type,
-    int firstParticle, int numParticles, int remIdx,
+    int firstParticle, int numParticles, int remIdx, int remNode,
     const MultipoleMoments& moments, const OrientedBox<double>& box,
             const OrientedBox<double>& boxBall,
             const unsigned int iParticleTypes, const int64_t nSPH);
@@ -1825,9 +2636,24 @@ public:
   void startSmooth(SmoothParams *p, int iLowhFix, int nSmooth,
 		   double dfBall2OverSoft2, const CkCallback &cb);
   void startReSmooth(SmoothParams *p, const CkCallback& cb);
+  void reSmoothSaved(SmoothParams *p, const CkCallback& cb);
+  void reSmoothSavedInit(SmoothParams *p);
+  static void reSmoothSavedNode(SmoothParams *p,
+                                std::vector<std::pair<int, TreePiece *> > &pieces);
+  static void forPiecesNode(std::vector<std::pair<int, TreePiece *> > &pieces,
+                            const std::function<void(TreePiece *)> &f,
+                            bool bSmoothProf);
+  void reSmoothSavedRange(SmoothParams *p, int iFirst, int iLast);
+  void savedReplayShare(SmoothParams *p,
+                        std::vector<std::pair<int, TreePiece *> > &pieces);
   void startMarkSmooth(SmoothParams *p, const CkCallback& cb);
+  void gatherMarkActives(int activeRung, int nSmoothGrown,
+                         const CkCallback& cb);
+  void markActivesLocal(int iGen, int bGather, int n, double *data,
+                        const CkCallback& cb);
 
   void finishNodeCache(const CkCallback& cb);
+  void finishNodeCacheLocal();
 
     /// @brief Retrieve the remote node, goes through the cache if present
     /// parent/which: the slot the walker read as empty; the SMP node
@@ -1855,6 +2681,10 @@ public:
 	/// and if we have, check also if we are done with all buckets
 	void finishBucket(int iBucket);
 
+	void replicateTreePieces(const CkCallback& cb);
+
+  void recvAck();
+
 	/** @brief Routine which does the tree walk on non-local nodes. It is
 	 * called back for every incoming node (which are those requested to the
 	 * cache during previous treewalks), and continue the treewalk from
@@ -1880,12 +2710,15 @@ public:
 	void fillRequestParticles(CkCacheRequestMsg<KeyType> *msg);
 	void fillRequestSmoothParticles(CkCacheRequestMsg<KeyType> *msg);
 	void flushSmoothParticles(CkCacheFillMsg<KeyType> *msg);
+	void ballQueryReply(int n, const char *data);
+	void ballQueryAck(int iSeq);
 	void processReqSmoothParticles();
 
     void startlb(const CkCallback &cb, int activeRung, bool bDoLB);
   void setTreePieceLoad(int activeRung);
   void populateSavedPhaseData(int phase, double tpload, unsigned int activeparts);
   bool havePhaseData(int phase);
+  void computeDDWeights(int maxRung);
   void savePhaseData(std::vector<double> &loads, std::vector<unsigned int>
     &parts_per_phase, double* shuffleloads, unsigned int *shuffleparts,
     int shufflelen);
@@ -1944,6 +2777,10 @@ public:
         // XXX - hashtable instead of map
         std::map<NodeKey,NonLocalMomentsClientList> nonLocalMomentsClients;
         bool localTreeBuildComplete;
+        /// Remote nodes whose moments this piece requested for its process
+        std::set<NodeKey> procMomentsAsked;
+        /// This piece is counted in DataManager::nProcMomentsPieces
+        bool bProcMoments;
         int getResponsibleIndex(int first, int last);
         
 
@@ -1954,9 +2791,25 @@ public:
         void deliverMomentsToClients(const std::map<NodeKey,NonLocalMomentsClientList>::iterator &it);
         void treeBuildComplete();
         void processRemoteRequestsForMoments();
+        void phaseLoadsOut(GravityParticle *binBegin, GravityParticle *binEnd,
+                           unsigned int *parts_per_phase, double *loads);
         void sendParticlesDuringDD(bool withqd);
-        void mergeAllParticlesAndSaveCentroid();
+        void mergeKeptParticlesAndSaveCentroid();
         bool otherIdlePesAvail();
+        /// Particle sweeps (drift, gas pressure) this piece has started;
+        /// every piece starts the same sweeps, so the count names a sweep.
+        int iSweepGen = 0;
+        /// This piece starts a particle sweep: its PE is no idle helper
+        /// until all its pieces have finished the sweep.
+        void sweepBegin();
+        void sweepDone();
+        /// The number of other PEs of the process that have no work left.
+        int nOtherIdlePes();
+        /// This piece has local buckets left in the current smooth pass, so
+        /// its PE is no idle helper for the CkLoop sharing.
+        bool bSmoothLocalBusy = false;
+        void smoothLocalBegin();
+        void smoothLocalDone();
 
 };
 
@@ -1967,6 +2820,65 @@ class LvArray : public CBase_LvArray {
     LvArray() {}
     LvArray(CkMigrateMessage* m) {}
     } ;
+
+/// @brief The cooling integrator of each PE, for the particles of any piece
+/// of its process (the cooling CkLoop in TreePiece::updateuDotParticles()).
+class CoolingMgr : public CBase_CoolingMgr {
+#ifndef COOLING_NONE
+    clDerivsData *CoolData = NULL;
+#endif
+#ifdef CUDACOOL
+    bool bGpuLaunch = false;    ///< a gpuLaunch() is on its way
+#endif
+ public:
+    CoolingMgr() {}
+    CoolingMgr(CkMigrateMessage *m) : CBase_CoolingMgr(m) {}
+#ifndef COOLING_NONE
+    /// This PE's cooling integrator, for particles of any piece
+    clDerivsData *coolData(COOL *cl) {
+        if(CoolData == NULL) CoolData = CoolDerivsInit(cl);
+        return CoolData;
+        }
+#endif
+#ifdef CUDACOOL
+    void gpuFilled(const CoolGpu::Slots &s, std::function<void()> &&done);
+    void gpuLaunch();
+    void gpuDone();
+    void gpuFinish(int iBatch);
+#endif
+};
+
+#ifdef PUSH_GRAVITY
+/// @brief Push gravity per process: each PE walks a share of the pushed
+/// buckets over the merged tree of its process (see TreePiece.cpp).
+class PushGravityMgr : public CBase_PushGravityMgr {
+    /// Pieces of this process with pushed particles (rank 0 only): index,
+    /// first particle in the gathered data, number of particles
+    std::vector<int> ownerPiece, ownerOffset, ownerCount;
+    /// One pushed bucket of this PE's share: its geometry, its particles in
+    /// pushParts and the position of its first particle in pushResult
+    struct PushItem {
+        PushBucket b;
+        int firstPart, n, resultOffset;
+    };
+    /// This PE's share of the pushed buckets, walked in time slices
+    /// (pushSlice) so that SPH work and requests from other processes run
+    /// in between
+    std::vector<PushItem> pushItems;
+    std::vector<ExternalGravityParticle> pushParts;
+    std::vector<double> pushResult;
+    std::vector<char> pushLocalPiece;
+    unsigned int iPushItem = 0;
+    int pushMaxBucket = 0;
+    void pushSlice();
+ public:
+    PushGravityMgr() {}
+    PushGravityMgr(CkMigrateMessage *m) : CBase_PushGravityMgr(m) {}
+    void pushBuckets(CkReductionMsg *msg);
+    void pushContinue();
+    void pushResults(CkReductionMsg *msg);
+};
+#endif
 
 int decodeReqID(int);
 int encodeOffset(int reqID, int x, int y, int z);
@@ -1995,8 +2907,9 @@ class ReductionHelper : public CBase_ReductionHelper {
   void pup(PUP::er &p);
 
   void countTreePieces(const CkCallback &cb);
-  void reduceBinCounts(int nBins, int64_t *binCounts, const CkCallback &cb);
-  void evaluateBoundaries(SFC::Key *keys, const int n, int isRefine, const CkCallback& cb);
+  int64_t *binCountsFor(int nBins);
+  void reduceBinCounts(int nBins, const CkCallback &cb);
+  void evaluateBoundaries(SFC::Key *keys, const int n, int isRefine, int maxRung, const CkCallback& cb);
   void evaluateBoundaries(const CkBitVector &binsToSplit, const CkCallback& cb);
 
   private:

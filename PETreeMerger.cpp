@@ -15,10 +15,34 @@ void PETreeMerger::mergeNonLocalRequests(GenericTreeNode *root, TreePiece *treeP
   }
 
   if(submittedRoots.length() == submittingTreePieceCounter.count){
+    // The last piece to submit does the work of every piece on this PE
+    // inside its own entry method.  Charge each piece its local tree build
+    // and an equal part of the merge walk, so that the load balancer sees
+    // the cost on the pieces that cause it.  Only while the load balancer
+    // measures: otherwise the running piece's entry time is not added and
+    // its load would go negative.
+#if CMK_LBDB_ON
+    const bool bMeasured = LBManager::Object()->StatsOn();
+#else
+    const bool bMeasured = false;
+#endif
+    const int n = submittedTreePieces.length();
+    const double t0 = CkWallTimer();
     mergeWalk(submittedRoots,submittedTreePieces);
-    for(int i = 0; i < submittedTreePieces.length(); i++){
-      submittedTreePieces[i]->mergeNonLocalRequestsDone();
+    const double tWalk = (CkWallTimer() - t0)/n;
+    double tMoved = 0.0;
+    for(int i = 0; i < n; i++){
+      TreePiece *tp = submittedTreePieces[i];
+      const double t1 = CkWallTimer();
+      tp->mergeNonLocalRequestsDone();
+      if(bMeasured && tp != treePiece) {
+        const double dt = CkWallTimer() - t1 + tWalk;
+        tp->setObjTime(tp->getObjTime() + dt);
+        tMoved += dt;
+      }
     }
+    if(bMeasured)
+      treePiece->setObjTime(treePiece->getObjTime() - tMoved);
     submittingTreePieceCounter.reset();
     submittedRoots.length() = 0;
     submittedTreePieces.length() = 0;

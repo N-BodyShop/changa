@@ -50,50 +50,50 @@ class ExternalGravityParticle {
 class extraSPHData 
 {
  private:
-    double _u;			/* Internal Energy */
-    double _fMetals;		/* Metalicity */
-#ifdef SPLITGAS
-    int64_t _iSplitOrder;	/* Gas from which this particle split*/
-#endif
-    double _fMFracOxygen;	/* Oxygen mass fraction  */
-    double _fMFracIron;		/* Iron mass fraction  */
-    double _fESNrate;		/* SN energy rate  */
-    double _fTimeCoolIsOffUntil;/* time cooling is turned back on */
-#ifndef COLLISION
-    Vector3D<cosmoType> _vPred;	/* Predicted velocities for velocity
-				   dependent forces */
-#endif
+    // First the fields that the sweeps over all gas read every substep
+    // (drift, pressure and sound speed, emergency adjust, bucket boxes), so
+    // that those sweeps touch few cache lines of each particle.
     double _uPred;		/* Predicted internal energy */
-    double _divv;		/* Diverence of the velocity */
-    Vector3D<double> _curlv;	/* Curl of the velocity */
-    double _mumax;		/* */
-    double _PdV;                /*!< Total work done by gas */
-    double _uDotPdV;            /*!< Change in energy from compression */
-    double _uDotAV;             /*!< Change in Energy from AV */
-    double _uDotDiff;           /*!< Change in Energy from diffusion */
-    double _c;			/* Speed of Sound */
-    double _PoverRho2;		/* Pressure/rho^2 */
-    double _BalsaraSwitch;	/* Pressure/rho^2 */
-    double _fBallMax;		/* Radius for inverse neighbor finding */
-#ifdef CULLENALPHA
-    double _CullenAlpha;        /* Alpha from Cullen & Dehnen 2010 */
-    double _TimeDivV;           /* Time at which dvds was last updated */
-    double _dvds;
-    double _dvdsOnSFull;        ///< dvds for use in the Cullen R calculation
-    double _dvds_old;           ///< Save dvds(OnSFull) for R calculation
+#ifndef COOLING_NONE
+    double _uDot;		/* Rate of change of u, for
+				   predicting u */
 #endif
 #ifdef DTADJUST
     double _dtNew;		/* New timestep from gas pressure */
 #endif
-    double _dTimeFB;		/* Track feedback time */
+    double _fBallMax;		/* Radius for inverse neighbor finding */
+    double _c;			/* Speed of Sound */
+    double _PoverRho2;		/* Pressure/rho^2 */
+    double _vSig;           /* Signal speed */
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+    double _fDivv_PdV; // Density evolution drhodt
+#endif
 #ifndef COOLING_NONE
-    double _uDot;		/* Rate of change of u, for
-				   predicting u */
     COOLPARTICLE _CoolParticle;	/* Abundances and any other cooling
 				   internal variables */
 #endif
+#ifdef SUPERBUBBLE
+    double _uHotDot; /* Hot phase rate of energy change */
+    double _uHotPred; /* Hot phase predicted energy */
+    double _massHot; /* Hot phase mass*/
+    double _fThermalCond; /* Conduction rate */
+#endif
+    double _fMetals;		/* Metalicity */
+#ifndef COLLISION
+    Vector3D<cosmoType> _vPred;	/* Predicted velocities for velocity
+				   dependent forces */
+#endif
+#ifdef MHD
+    Vector3D<double> _BPred;	/* Predicted magnetic field */
+    Vector3D<double> _BDot;	/* Change in magnetic field from induction, AR and cleaning */
+    double _BCleanPred;	/* Predicted cleaning field */
+    double _BCleanDot;	/* Change in cleaning field */
+#ifdef MHD_ENERGYDEBUG
+    double _eDebug;	/* debug: energy the divergence cleaning took from this particle */
+    double _eDebugRate;	/* debug: psi damping power at the last force evaluation */
+#endif
+#endif
 #ifdef DIFFUSION
-    double _diff;		/* Diffusion coefficient, based on Smagorinski  */
     double _fMetalsDot;
     double _fMetalsPred;
     double _fMFracOxygenDot;
@@ -101,15 +101,100 @@ class extraSPHData
     double _fMFracOxygenPred;
     double _fMFracIronPred;
 #endif
+    // The rest
+    double _u;			/* Internal Energy */
+#ifdef SPLITGAS
+    int64_t _iSplitOrder;	/* Gas from which this particle split*/
+#endif
+    double _fMFracOxygen;	/* Oxygen mass fraction  */
+    double _fMFracIron;		/* Iron mass fraction  */
+    double _fESNrate;		/* SN energy rate  */
+    double _fTimeCoolIsOffUntil;/* time cooling is turned back on */
+    double _divv;		/* Diverence of the velocity */
+    Vector3D<double> _curlv;	/* Curl of the velocity */
+    double _mumax;		/* */
+    double _PdV;                /*!< Total work done by gas */
+    double _uDotPdV;            /*!< Change in energy from compression */
+    double _uDotAV;             /*!< Change in Energy from AV */
+    double _uDotDiff;           /*!< Change in Energy from diffusion */
+#if defined(CULLENALPHA) || defined(CORRPARTITION)
+    double _CullenAlpha;        /* Alpha from Cullen & Dehnen 2010 or from Wissing 2025 */
+    double _TimeDivV;           /* Time at which dvds was last updated */
+#endif
+#ifdef CORRPARTITION_AV
+    double _QPrev;              /* partition Q of the last pre-force pass as an active */
+#endif
+#ifdef CULLENALPHA
+    double _dvds;
+    double _dvdsOnSFull;        ///< dvds for use in the Cullen R calculation
+    double _dvds_old;           ///< Save dvds(OnSFull) for R calculation
+#endif
+#ifdef MHD
+    Vector3D<double> _B;	/* Magnetic field */
+    Vector3D<double> _curlB;	/* Curl of the magnetic field / Current density */
+    double _divB;	/* Divergence of magnetic field */
+    double _BClean;	/* Cleaning field for the magnetic field */
+    float _divBCleanPhi;  /* static cleaning: factor on the boost, this call (not pupped) */
+    float _divBLoad;      /* static cleaning: coupling load received, this call (not pupped) */
+#endif
+#ifdef ISPH
+    Vector3D<double> _IgrD;        /* Linear corretions of gradient - diagonal terms */
+    Vector3D<double> _IgrOD;    /* Linear corretions of gradient - off-diagonal terms */
+    Vector3D<double> _IgD;    /* Zero moment for normalizing boundary term  */
+#endif
+#if defined(PHYSVISC) || defined(RECONSTRUCTION)
+    Vector3D<double> _dvdxD;        /* Gradient of velocity - diagonal terms */
+    Vector3D<double> _dvdxOD;    /* Gradient of velocity - strain tensor terms - off-diagonal terms */
+#ifdef RECONSTRUCTION
+    Vector3D<double> _dudxD;        /* Gradient of internal energy */
+#ifdef MHD
+    Vector3D<double> _dBdxD;        /* Gradient of magnetic field - diagonal terms */
+    Vector3D<double> _dBdxUOD;        /* Gradient of magnetic field - off-diagonal terms */
+    Vector3D<double> _dBdxLOD;        /* Gradient of magnetic field - off-diagonal terms */
+#endif
+#endif
+#endif
+#ifdef OUTURBDRIVER
+    Vector3D<double> _TurbAcc;    /* Corrected driving sample held over one base step */
+#endif
+#ifdef SPIN
+    Vector3D<double> _Lerr;        /* Angular momentum error */
+    Vector3D<double> _LerrPred;    /* Predicted Angular momentum error */
+    Vector3D<double> _LerrDot;    /* Change in Angular momentum error */
+#endif
+#ifdef HYPCOND
+    Vector3D<double> _QCond;       /* Conductive heat flux */
+    Vector3D<double> _QCondPred;   /* Predicted heat flux */
+    Vector3D<double> _QCondTarget; /* Q's -kappa grad u of the last pressure pass */
+    double _fTauCond;              /* Relaxation time of the heat flux */
+#endif
+#ifdef CORRPARTITION
+    double _fDensityQ;
+    double _fDensityQterm;  ///< partition factor of the running pass, applied after it (not pupped)
+    double _fDensity0;           // density snapshot for drift predictor
+    double _divr;                  // div r for gradh correction (~3 for uniform)
+    double _faceNorm;              // face operator size / uniform gas, N~
+    double _fDivvCGradH; /* GradH correction term */
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+    double _sErr, _sErrPred, _dsErr, _duErrDot, _uErrC;
+#endif
+#endif
+#ifdef CHECKQUALITY
+    double _Q0;        /* Partition of unity, sum (m/rho) W (gasoline PreForceTerms) */
+    double _E1;        /* sum V dx.(C dx) dW, ideally 3 */
+    double _E0;        /* Zeroth order error * h, x+y+z summed as in gasoline */
+#endif
+    double _dTimeFB;		/* Track feedback time */
+#ifdef DIFFUSION
+    double _diff;		/* Diffusion coefficient, based on Smagorinski  */
+#endif
 #ifdef SUPERBUBBLE
     COOLPARTICLE _CoolParticleHot;	
     int _cpHotInit; /* Do we need to initialize the Hot Coolparticle? */
     double _uHot; /* Hot phase energy */
-    double _uHotDot; /* Hot phase rate of energy change */
-    double _uHotPred; /* Hot phase predicted energy */
-    double _massHot; /* Hot phase mass*/
+#ifdef DENSITYU
     double _fDensityU; /* Energy-scaled density */
-    double _fThermalCond; /* Conduction rate */
+#endif
     double _fPromoteSum; /* Total evaporated mass */
     double _fPromoteSumuPred; /* Total evaporating energy */
     double _fPromoteuPredInit; /* Original energy pre-evaporation */
@@ -138,15 +223,90 @@ class extraSPHData
     inline double& uDotDiff() {return _uDotDiff;}
     inline double& c() {return _c;}
     inline double& PoverRho2() {return _PoverRho2;}
-    inline double& BalsaraSwitch() {return _BalsaraSwitch;}
     inline double& fBallMax() {return _fBallMax;}
-#ifdef CULLENALPHA
+    inline double& vSig() {return _vSig;}
+#if defined(CULLENALPHA) || defined(CORRPARTITION)
     inline double CullenAlpha() const {return _CullenAlpha;}
     inline double& CullenAlpha() {return _CullenAlpha;}
     inline double& TimeDivV() {return _TimeDivV;}
+#endif
+#ifdef CORRPARTITION_AV
+    inline double& QPrev() {return _QPrev;}
+#endif
+#ifdef CULLENALPHA
     inline double& dvds() {return _dvds;}
     inline double& dvdsOnSFull() {return _dvdsOnSFull;}
     inline double& dvds_old() {return _dvds_old;}
+#endif
+#ifdef MHD
+    inline Vector3D<double>& B() {return _B;}
+    inline Vector3D<double>& BPred() {return _BPred;}
+    inline Vector3D<double>& BDot() {return _BDot;}
+    inline Vector3D<double>& curlB() {return _curlB;}
+    inline double& divB() {return _divB;}
+#ifdef MHD_ENERGYDEBUG
+    inline double& eDebug() {return _eDebug;}
+    inline double& eDebugRate() {return _eDebugRate;}
+#endif
+    inline double& BClean() {return _BClean;}
+    inline double& BCleanPred() {return _BCleanPred;}
+    inline double& BCleanDot() {return _BCleanDot;}
+    inline float& divBCleanPhi() {return _divBCleanPhi;}
+    inline float& divBLoad() {return _divBLoad;}
+#endif
+#ifdef ISPH
+    inline Vector3D<double>& IgrD() {return _IgrD;}
+    inline Vector3D<double>& IgrOD() {return _IgrOD;}
+    inline Vector3D<double>& IgD() {return _IgD;}
+#endif
+#if defined(PHYSVISC) || defined(RECONSTRUCTION)
+    inline Vector3D<double>& dvdxD() {return _dvdxD;}
+    inline Vector3D<double>& dvdxOD() {return _dvdxOD;}
+#ifdef RECONSTRUCTION
+    inline Vector3D<double>& dudxD() {return _dudxD;}
+#ifdef MHD
+    inline Vector3D<double>& dBdxD() {return _dBdxD;}
+    inline Vector3D<double>& dBdxUOD() {return _dBdxUOD;}
+    inline Vector3D<double>& dBdxLOD() {return _dBdxLOD;}
+#endif
+#endif
+#endif
+#ifdef OUTURBDRIVER
+    inline Vector3D<double>& TurbAcc() {return _TurbAcc;}
+#endif
+#ifdef SPIN
+    inline Vector3D<double>& Lerr() {return _Lerr;}
+    inline Vector3D<double>& LerrPred() {return _LerrPred;}
+    inline Vector3D<double>& LerrDot() {return _LerrDot;}
+#endif
+#ifdef HYPCOND
+    inline Vector3D<double>& QCond() {return _QCond;}
+    inline Vector3D<double>& QCondPred() {return _QCondPred;}
+    inline Vector3D<double>& QCondTarget() {return _QCondTarget;}
+    inline double& fTauCond() {return _fTauCond;}
+#endif
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+    inline double& fDivv_PdV() {return _fDivv_PdV;}
+#endif
+#ifdef CORRPARTITION
+    inline double& fDensityQ() {return _fDensityQ;}
+    inline double& fDensityQterm() {return _fDensityQterm;}
+    inline double& fDensity0() {return _fDensity0;}
+    inline double& divr() {return _divr;}
+    inline double& faceNorm() {return _faceNorm;}
+    inline double& fDivvCGradH() {return _fDivvCGradH;}
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+    inline double& sErr() {return _sErr;}
+    inline double& sErrPred() {return _sErrPred;}
+    inline double& dsErr() {return _dsErr;}
+    inline double& duErrDot() {return _duErrDot;}
+    inline double& uErrC() {return _uErrC;}
+#endif
+#endif
+#ifdef CHECKQUALITY
+    inline double& Q0() {return _Q0;}
+    inline double& E1() {return _E1;}
+    inline double& E0() {return _E0;}
 #endif
 #ifdef DTADJUST
     inline double& dtNew() {return _dtNew;}
@@ -172,7 +332,9 @@ class extraSPHData
     inline double& uHotPred() {return _uHotPred;}
     inline double& uHotDot() {return _uHotDot;}
     inline double& massHot() {return _massHot;}
+#ifdef DENSITYU
     inline double& fDensityU() {return _fDensityU;}
+#endif
     inline double& fThermalCond() {return _fThermalCond;}
     inline double& fPromoteSum() {return _fPromoteSum;}
     inline double& fPromoteSumuPred() {return _fPromoteSumuPred;}
@@ -202,15 +364,84 @@ class extraSPHData
         p | _uDotDiff;
 	p |  _c;
 	p | _PoverRho2;
-	p | _BalsaraSwitch;
 	p | _fBallMax;
-#ifdef CULLENALPHA
+    	p |  _vSig;
+#if defined(CULLENALPHA) || defined(CORRPARTITION)
         p | _CullenAlpha;
         p | _TimeDivV;
+ #endif
+#ifdef CORRPARTITION_AV
+        p | _QPrev;
+#endif
+#ifdef CULLENALPHA
         p | _dvds;
         p | _dvdsOnSFull;
         p | _dvds_old;
-#endif 
+#endif
+#ifdef MHD
+   	p | _B;
+   	p | _BPred;
+   	p | _BDot;
+    	p | _curlB;
+    	p | _divB;
+#ifdef MHD_ENERGYDEBUG
+    	p | _eDebug;
+    	p | _eDebugRate;
+#endif
+    	p | _BClean;
+    	p | _BCleanPred;
+    	p | _BCleanDot;
+#endif
+#ifdef ISPH
+        p | _IgrD;
+        p | _IgrOD;
+	p | _IgD;
+#endif
+#if defined(PHYSVISC) || defined(RECONSTRUCTION)
+        p | _dvdxD;
+        p | _dvdxOD;
+#ifdef RECONSTRUCTION
+        p | _dudxD;
+#ifdef MHD
+        p | _dBdxD;
+        p | _dBdxUOD;
+	p | _dBdxLOD;
+#endif
+#endif
+#endif
+#ifdef OUTURBDRIVER
+        p | _TurbAcc;
+#endif
+#ifdef SPIN
+        p | _Lerr;
+        p | _LerrPred;
+	p | _LerrDot;
+#endif
+#ifdef HYPCOND
+        p | _QCond;
+        p | _QCondPred;
+        p | _QCondTarget;
+        p | _fTauCond;
+#endif
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+        p | _fDivv_PdV;
+#endif
+#ifdef CORRPARTITION
+        p | _fDensityQ;
+        p | _fDensity0;
+        p | _divr;
+	p | _fDivvCGradH;
+        p | _faceNorm;
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+        p | _sErr; p | _sErrPred; p | _dsErr;
+        p | _duErrDot; p | _uErrC;
+#endif
+#endif
+#ifdef CHECKQUALITY
+	p | _Q0;
+    p | _E1;
+    p | _E0;
+#endif
 #ifdef DTADJUST
         p | _dtNew;
 #endif
@@ -230,16 +461,18 @@ class extraSPHData
 #endif
 #ifdef SUPERBUBBLE
 	p((char *) &_CoolParticleHot, sizeof(_CoolParticleHot)); /* PUPs as bytes */
-    p| _cpHotInit;
-    p| _uHot;
-    p| _uHotDot;
-    p| _uHotPred;
-    p| _massHot;
-    p| _fDensityU;
-    p| _fThermalCond;
-    p| _fPromoteSum;
-    p| _fPromoteSumuPred;
-    p| _fPromoteuPredInit;
+   	p| _cpHotInit;
+    	p| _uHot;
+    	p| _uHotDot;
+    	p| _uHotPred;
+    	p| _massHot;
+#ifdef DENSITYU
+    	p| _fDensityU;
+#endif
+    	p| _fThermalCond;
+    	p| _fPromoteSum;
+    	p| _fPromoteSumuPred;
+    	p| _fPromoteuPredInit;
 #endif
 	}
 #endif
@@ -370,6 +603,17 @@ private:
 
 public:
         Vector3D<cosmoType> velocity;
+        // Next to position and velocity: the fields that the sweeps over all
+        // particles every substep read (drift, bucket boxes, emergency adjust,
+        // gas pressure), so that they touch few cache lines of each particle.
+        int rung;  ///< the current rung (greater means faster)
+        unsigned int iType;	///< Bitmask to hold particle type information
+	void *extraData;	/* SPH or Star particle data */
+        cosmoType fBall;           ///< Neighbor search radius for smoothing
+        cosmoType fDensity;
+#ifdef NEED_DT
+        cosmoType dt;
+#endif
 	Vector3D<cosmoType> treeAcceleration;
 #ifdef COLLISION
 	cosmoType dtCol;
@@ -384,24 +628,30 @@ public:
                                 ///  is actually stored as (1/time^2)
                                 ///  since the gravity calculation
                                 ///  naturally gives us (G M/R^3).
-        cosmoType fBall;           ///< Neighbor search radius for smoothing
-        cosmoType fDensity;
-        int rung;  ///< the current rung (greater means faster)
-        unsigned int iType;	///< Bitmask to hold particle type information
 #ifdef SIDMINTERACT
         int iNSIDMInteractions; // SIDM number of interactions
 #endif
+#ifdef FDM
+        // Fuzzy dark matter quantum pressure (FDM.cpp), comoving units:
+        Vector3D<double> fdmGrad; ///< grad ln rho
+        double fdmQ;              ///< quantum potential Q
+#ifdef FDM_DEBUG
+        Vector3D<double> fdmAcc;  ///< FDM acceleration (-grad Q + dissipation, before the kick's a factors), only for .aqp
+#endif
+        double fdmOmega;          ///< 1 + (h/3rho) d rho/dh with grad-h (iFDMHMode 2), else 1
+        double fdmE;              ///< bFDMDiss: dissipated energy per mass e (physical, as gas u)
+        double fdmEDot;           ///< de/dt
+        Vector3D<double> fdmDvD;  ///< bFDMDiss: velocity strain, diagonal
+        Vector3D<double> fdmDvOD; ///< velocity strain, off-diagonal (xy,yz,xz)
+        double fdmZeta;           ///< bFDMSoftH + iFDMHMode 2: psi = (dW/d eps)/m, then zeta = psi h/(3 rho Omega)
+#endif
 #ifdef CHANGESOFT
 	cosmoType fSoft0;
-#endif
-#ifdef NEED_DT
-        cosmoType dt;
 #endif
         cosmoType interMass;
 
         SFC::Key key;
         int64_t iOrder;	///< Input order of particles; unique particle ID
-	void *extraData;	/* SPH or Star particle data */
 
 #if COSMO_STATS > 1
 	double intcellmass;
@@ -440,9 +690,22 @@ public:
           p | fBall;
           p | iOrder;
           p | rung;
-	  p | iType;
+          p | iType;
 #ifdef SIDMINTERACT
           p | iNSIDMInteractions; // SIDM
+#endif
+#ifdef FDM
+          p | fdmGrad;
+          p | fdmQ;
+#ifdef FDM_DEBUG
+          p | fdmAcc;
+#endif
+          p | fdmOmega;
+          p | fdmE;
+          p | fdmEDot;
+          p | fdmDvD;
+          p | fdmDvOD;
+          p | fdmZeta;
 #endif
 #ifdef CHANGESOFT
 	  p | fSoft0;
@@ -495,15 +758,97 @@ public:
         inline double& uDotDiff() { IMAGAS; return (((extraSPHData*)extraData)->uDotDiff());}
 	inline double& c() { IMAGAS; return (((extraSPHData*)extraData)->c());}
 	inline double& PoverRho2() { IMAGAS; return (((extraSPHData*)extraData)->PoverRho2());}
-	inline double& BalsaraSwitch() { IMAGAS; return (((extraSPHData*)extraData)->BalsaraSwitch());}
 	inline double& fBallMax() { IMAGAS; return (((extraSPHData*)extraData)->fBallMax());}
-#ifdef CULLENALPHA
+    	inline double& vSig() { IMAGAS; return (((extraSPHData*)extraData)->vSig());}
+#if defined(CULLENALPHA) || defined(CORRPARTITION)
         inline double CullenAlpha() const {IMAGAS; return (((extraSPHData*)extraData)->CullenAlpha());}
         inline double& CullenAlpha() {IMAGAS; return (((extraSPHData*)extraData)->CullenAlpha());}
         inline double& TimeDivV() {IMAGAS; return (((extraSPHData*)extraData)->TimeDivV());}
+ #endif
+#ifdef CORRPARTITION_AV
+        inline double& QPrev() {IMAGAS; return (((extraSPHData*)extraData)->QPrev());}
+#endif
+#ifdef CULLENALPHA
         inline double& dvds() {IMAGAS; return (((extraSPHData*)extraData)->dvds());}
         inline double& dvdsOnSFull() {IMAGAS; return (((extraSPHData*)extraData)->dvdsOnSFull());}
         inline double& dvds_old() {IMAGAS; return (((extraSPHData*)extraData)->dvds_old());}
+#endif
+#ifdef MHD
+   	inline Vector3D<double>& B() { IMAGAS; return (((extraSPHData*)extraData)->B());}
+    	inline Vector3D<double>& BPred() { IMAGAS; return (((extraSPHData*)extraData)->BPred());}
+    	inline Vector3D<double>& BDot() { IMAGAS; return (((extraSPHData*)extraData)->BDot());}
+    	inline Vector3D<double>& curlB() { IMAGAS; return (((extraSPHData*)extraData)->curlB());}
+    	inline double& divB() {IMAGAS; return (((extraSPHData*)extraData)->divB());}
+#ifdef MHD_ENERGYDEBUG
+    	inline double& eDebug() {IMAGAS; return (((extraSPHData*)extraData)->eDebug());}
+    	inline double& eDebugRate() {IMAGAS; return (((extraSPHData*)extraData)->eDebugRate());}
+#endif
+    	inline double& BClean() {IMAGAS; return (((extraSPHData*)extraData)->BClean());}
+    	inline double& BCleanPred() {IMAGAS; return (((extraSPHData*)extraData)->BCleanPred());}
+    	inline double& BCleanDot() {IMAGAS; return (((extraSPHData*)extraData)->BCleanDot());}
+#endif
+#ifdef ISPH
+#ifdef MHD
+	inline float& divBCleanPhi() { IMAGAS; return (((extraSPHData*)extraData)->divBCleanPhi());}
+	inline float& divBLoad() { IMAGAS; return (((extraSPHData*)extraData)->divBLoad());}
+#endif
+	inline Vector3D<double>& IgrD() { IMAGAS; return (((extraSPHData*)extraData)->IgrD());}
+        inline Vector3D<double>& IgrOD() { IMAGAS; return (((extraSPHData*)extraData)->IgrOD());}
+	inline Vector3D<double>& IgD() { IMAGAS; return (((extraSPHData*)extraData)->IgD());}
+#endif
+#if defined(PHYSVISC) || defined(RECONSTRUCTION)
+        inline Vector3D<double>& dvdxD() { IMAGAS; return (((extraSPHData*)extraData)->dvdxD());}
+        inline Vector3D<double>& dvdxOD() { IMAGAS; return (((extraSPHData*)extraData)->dvdxOD());}
+#ifdef RECONSTRUCTION
+        inline Vector3D<double>& dudxD() { IMAGAS; return (((extraSPHData*)extraData)->dudxD());}
+#ifdef MHD
+        inline Vector3D<double>& dBdxD() { IMAGAS; return (((extraSPHData*)extraData)->dBdxD());}
+        inline Vector3D<double>& dBdxUOD() { IMAGAS; return (((extraSPHData*)extraData)->dBdxUOD());}
+	inline Vector3D<double>& dBdxLOD() { IMAGAS; return (((extraSPHData*)extraData)->dBdxLOD());}
+#endif
+#endif
+#endif
+#ifdef OUTURBDRIVER
+        inline Vector3D<double>& TurbAcc() { IMAGAS; return (((extraSPHData*)extraData)->TurbAcc());}
+#endif
+#ifdef SPIN
+        inline Vector3D<double>& Lerr() { IMAGAS; return (((extraSPHData*)extraData)->Lerr());}
+        inline Vector3D<double>& LerrPred() { IMAGAS; return (((extraSPHData*)extraData)->LerrPred());}
+        inline Vector3D<double>& LerrDot() { IMAGAS; return (((extraSPHData*)extraData)->LerrDot());}
+#endif
+#ifdef HYPCOND
+        inline Vector3D<double>& QCond() { IMAGAS; return (((extraSPHData*)extraData)->QCond());}
+        inline Vector3D<double>& QCondPred() { IMAGAS; return (((extraSPHData*)extraData)->QCondPred());}
+        inline Vector3D<double>& QCondTarget() { IMAGAS; return (((extraSPHData*)extraData)->QCondTarget());}
+        inline double& fTauCond() { IMAGAS; return (((extraSPHData*)extraData)->fTauCond());}
+        /// The part of the conductivity that conducts directly between
+        /// pairs, up to rho c h/2 (a: scale factor); Q carries the rest
+        inline double fThermalCondDir(double a) {
+            return std::min(fThermalCond(), 0.5*fDensity*c()*0.5*fBall/a);
+        }
+#endif
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+        inline double& fDivv_PdV() {IMAGAS; return (((extraSPHData*)extraData)->fDivv_PdV());}
+#endif
+#ifdef CORRPARTITION
+        inline double& fDensityQ() {IMAGAS; return (((extraSPHData*)extraData)->fDensityQ());}
+        inline double& fDensityQterm() {IMAGAS; return (((extraSPHData*)extraData)->fDensityQterm());}
+        inline double& fDensity0() {IMAGAS; return (((extraSPHData*)extraData)->fDensity0());}
+        inline double& divr() {IMAGAS; return (((extraSPHData*)extraData)->divr());}
+        inline double& faceNorm() {IMAGAS; return (((extraSPHData*)extraData)->faceNorm());}
+	inline double& fDivvCGradH() {IMAGAS; return (((extraSPHData*)extraData)->fDivvCGradH());}
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+        inline double& sErr() {IMAGAS; return (((extraSPHData*)extraData)->sErr());}
+        inline double& sErrPred() {IMAGAS; return (((extraSPHData*)extraData)->sErrPred());}
+        inline double& dsErr() {IMAGAS; return (((extraSPHData*)extraData)->dsErr());}
+        inline double& duErrDot() {IMAGAS; return (((extraSPHData*)extraData)->duErrDot());}
+        inline double& uErrC() {IMAGAS; return (((extraSPHData*)extraData)->uErrC());}
+#endif
+#endif
+#ifdef CHECKQUALITY
+        inline double& Q0() {IMAGAS; return (((extraSPHData*)extraData)->Q0());}
+        inline double& E1() {IMAGAS; return (((extraSPHData*)extraData)->E1());}
+        inline double& E0() {IMAGAS; return (((extraSPHData*)extraData)->E0());}
 #endif
 #ifdef DTADJUST
 	inline double& dtNew() { IMAGAS; return (((extraSPHData*)extraData)->dtNew());}
@@ -529,7 +874,9 @@ public:
 	inline double& uHotPred() { IMAGAS; return (((extraSPHData*)extraData)->uHotPred());}
 	inline double& uHotDot() { IMAGAS; return (((extraSPHData*)extraData)->uHotDot());}
 	inline double& massHot() { IMAGAS; return (((extraSPHData*)extraData)->massHot());}
+#ifdef DENSITYU
 	inline double& fDensityU() { IMAGAS; return (((extraSPHData*)extraData)->fDensityU());}
+#endif
 	inline double& fThermalCond() { IMAGAS; return (((extraSPHData*)extraData)->fThermalCond());}
 	inline double& fPromoteSum() { IMAGAS; return (((extraSPHData*)extraData)->fPromoteSum());}
 	inline double& fPromoteSumuPred() { IMAGAS; return (((extraSPHData*)extraData)->fPromoteSumuPred());}
@@ -589,7 +936,18 @@ public:
 #define TYPE_NEWSINKING        (1<<9)
 #define TYPE_PROMOTED          (1<<10)
 #define TYPE_FEEDBACK          (1<<11)
-#define TYPE_MAXTYPE           (1<<12)
+/// TYPE_FEEDBACK gas hotter than dEvapMinTemp: the particles that can
+/// promote cold neighbours (TreePiece::markHotFeedback()).
+#define TYPE_HOTFEEDBACK       (1<<12)
+/// A ball gather found fewer than SmoothParams::nSmoothMinBall neighbours:
+/// the particle waits for a kNN pass over its nearest neighbours
+/// (Main::ballSmoothMin()).
+#define TYPE_SMOOTHSHORT       (1<<13)
+/// Gas marked after the pre-force pass, inside an active's ball that its
+/// nSmoothMin fallback grew: it still needs its pre-force gradients
+/// (Main::markGrownBalls(), CORR_NO_DENSITY_PASS).
+#define TYPE_NEWNBR            (1<<14)
+#define TYPE_MAXTYPE           (1<<15)
 
 	inline bool isDark() const { return TYPETest(this, TYPE_DARK);}
 	inline bool isGas() const { return TYPETest(this, TYPE_GAS);}
@@ -610,6 +968,11 @@ inline int TYPETest(const GravityParticle *a, unsigned int b) {
 /// @brief Set a type flag.
 inline int TYPESet(GravityParticle *a, unsigned int b) {
     return a->iType |= b;
+    }
+/// @brief Set a type flag of a particle that other threads may flag at
+/// the same time (other ranks' particles used in place).
+inline void TYPESetAtomic(GravityParticle *a, unsigned int b) {
+    __atomic_fetch_or(&a->iType, b, __ATOMIC_RELAXED);
     }
 /// @brief Unset a type flag.
 inline int TYPEReset(GravityParticle *a, unsigned int b) {
@@ -669,6 +1032,16 @@ class ExternalSmoothParticle {
 #endif
   Vector3D<cosmoType> vPred;
   Vector3D<cosmoType> treeAcceleration;
+#ifdef FDM
+  Vector3D<double> fdmGrad;
+#ifdef FDM_DEBUG
+  Vector3D<double> fdmAcc;
+#endif
+  double fdmEDot;
+  Vector3D<double> fdmDvD;
+  Vector3D<double> fdmDvOD;
+  double fdmZeta;
+#endif
   double mumax;
   double PdV;
   double uDotPdV;
@@ -676,13 +1049,68 @@ class ExternalSmoothParticle {
   double uDotDiff;
   double c;
   double PoverRho2;
-  double BalsaraSwitch;
   double fBallMax;
-#ifdef CULLENALPHA
+  double vSig;
+#if defined(CULLENALPHA) || defined(CORRPARTITION)
   double CullenAlpha;
   double TimeDivV;
+ #endif
+#ifdef CULLENALPHA
   double dvds;
   double dvds_old;
+#endif
+#ifdef MHD
+  Vector3D<double> B;
+  Vector3D<double> BPred;
+  Vector3D<double> BDot;
+  Vector3D<double> curlB;
+  double divB;
+  double BClean;
+  double BCleanPred;
+  double BCleanDot;
+#endif
+#ifdef ISPH
+  Vector3D<double> IgrD;
+  Vector3D<double> IgrOD;
+  Vector3D<double> IgD;
+#endif
+#if defined(PHYSVISC) || defined(RECONSTRUCTION)
+  Vector3D<double> dvdxD;
+  Vector3D<double> dvdxOD;
+#ifdef RECONSTRUCTION
+  Vector3D<double> dudxD;
+#ifdef MHD
+  Vector3D<double> dBdxD;
+  Vector3D<double> dBdxUOD;
+  Vector3D<double> dBdxLOD;
+#endif
+#endif
+#endif
+#ifdef SPIN
+  Vector3D<double> Lerr;
+  Vector3D<double> LerrPred;
+  Vector3D<double> LerrDot;
+#endif
+#ifdef HYPCOND
+  Vector3D<double> QCondPred;
+#endif
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+  double fDivv_PdV;
+#endif
+#ifdef CORRPARTITION
+  double fDensityQ;
+  double fDensity0;
+  double divr;
+  double faceNorm;
+  double fDivvCGradH;
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+  double sErr, sErrPred, dsErr, duErrDot, uErrC;
+#endif
+#endif
+#ifdef CHECKQUALITY
+  double Q0;
+  double E1;
+  double E0;
 #endif
   double u;
   double uPred;
@@ -705,7 +1133,9 @@ class ExternalSmoothParticle {
   double uHotDot;
   double uHotPred;
   double massHot;
+#ifdef DENSITYU
   double fDensityU;
+#endif
   double fThermalCond;
   double fPromoteSum;
   double fPromoteSumuPred;
@@ -734,6 +1164,16 @@ class ExternalSmoothParticle {
       dtCol = p->dtCol;
       iOrderCol = p->iOrderCol;
 #endif
+#ifdef FDM
+          fdmGrad = p->fdmGrad;
+#ifdef FDM_DEBUG
+          fdmAcc = p->fdmAcc;
+#endif
+          fdmEDot = p->fdmEDot;
+          fdmDvD = p->fdmDvD;
+          fdmDvOD = p->fdmDvOD;
+          fdmZeta = p->fdmZeta;
+#endif
 	  if(TYPETest(p, TYPE_GAS)) {
 	      vPred = p->vPred();
 	      mumax = p->mumax();
@@ -743,13 +1183,72 @@ class ExternalSmoothParticle {
               uDotDiff = p->uDotDiff();
 	      c = p->c();
 	      PoverRho2 = p->PoverRho2();
-	      BalsaraSwitch = p->BalsaraSwitch();
 	      fBallMax = p->fBallMax();
-#ifdef CULLENALPHA
+	      vSig = p->vSig();
+#if defined(CULLENALPHA) || defined(CORRPARTITION)
 	      CullenAlpha = p->CullenAlpha();
               TimeDivV = p->TimeDivV();
+#endif
+#ifdef CULLENALPHA
               dvds = p->dvds();
-              dvds_old = p->dvds_old();
+	      dvds_old = p->dvds_old();
+#endif
+#ifdef MHD
+    B = p->B();
+    BPred = p->BPred();
+    BClean = p->BClean();
+    BCleanPred = p->BCleanPred();
+              BDot = p->BDot();
+              curlB = p->curlB();
+              divB = p->divB();
+              BCleanDot = p->BCleanDot();
+#endif
+#ifdef ISPH
+              IgrD = p->IgrD();
+              IgrOD = p->IgrOD();
+	      IgD = p->IgD();
+#endif
+#if defined(PHYSVISC) || defined(RECONSTRUCTION)
+              dvdxD = p->dvdxD();
+              dvdxOD = p->dvdxOD();
+#ifdef RECONSTRUCTION
+              dudxD = p->dudxD();
+#ifdef MHD
+              dBdxD = p->dBdxD();
+              dBdxUOD = p->dBdxUOD();
+	      dBdxLOD = p->dBdxLOD();
+#endif
+#endif
+#endif
+#ifdef SPIN
+    Lerr = p->Lerr();
+    LerrPred = p->LerrPred();
+    LerrDot = p->LerrDot();
+#endif
+#ifdef HYPCOND
+    QCondPred = p->QCondPred();
+#endif
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+              fDivv_PdV = p->fDivv_PdV();
+#endif
+#ifdef CORRPARTITION
+              fDensityQ = p->fDensityQ();
+              fDensity0 = p->fDensity0();
+              divr = p->divr();
+              faceNorm = p->faceNorm();
+	      fDivvCGradH = p->fDivvCGradH();
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+              sErr = p->sErr();
+              sErrPred = p->sErrPred();
+              dsErr = p->dsErr();
+              duErrDot = p->duErrDot();
+              uErrC = p->uErrC();
+#endif
+#endif
+#ifdef CHECKQUALITY
+              E1 = p->E1();
+              Q0 = p->Q0();
+              E0 = p->E0();
 #endif
 	      curlv = p->curlv();
 	      u = p->u();
@@ -774,7 +1273,9 @@ class ExternalSmoothParticle {
           uHotPred = p->uHotPred();
           uHotDot = p->uHotDot();
           massHot = p->massHot();
+#ifdef DENSITYU
           fDensityU = p->fDensityU();
+#endif
           fThermalCond = p->fThermalCond();
           fPromoteSum = p->fPromoteSum();
           fPromoteSumuPred = p->fPromoteSumuPred();
@@ -808,6 +1309,16 @@ class ExternalSmoothParticle {
       tmp->dtCol = dtCol;
       tmp->iOrderCol = iOrderCol;
 #endif
+#ifdef FDM
+      tmp->fdmGrad = fdmGrad;
+#ifdef FDM_DEBUG
+      tmp->fdmAcc = fdmAcc;
+#endif
+      tmp->fdmEDot = fdmEDot;
+      tmp->fdmDvD = fdmDvD;
+      tmp->fdmDvOD = fdmDvOD;
+      tmp->fdmZeta = fdmZeta;
+#endif
       if(TYPETest(tmp, TYPE_GAS)) {
 	  tmp->vPred() = vPred;
 	  tmp->mumax() = mumax;
@@ -817,13 +1328,72 @@ class ExternalSmoothParticle {
           tmp->uDotDiff() = uDotDiff;
 	  tmp->c() = c;
 	  tmp->PoverRho2() = PoverRho2;
-	  tmp->BalsaraSwitch() = BalsaraSwitch;
 	  tmp->fBallMax() = fBallMax;
-#ifdef CULLENALPHA
+      	  tmp->vSig() = vSig;
+ #if defined(CULLENALPHA) || defined(CORRPARTITION)
 	  tmp->CullenAlpha() = CullenAlpha;
           tmp->TimeDivV() = TimeDivV;
+#endif
+ #ifdef CULLENALPHA
           tmp->dvds() = dvds;
           tmp->dvds_old() = dvds_old;
+#endif
+#ifdef MHD
+      	  tmp->B() = B;
+      	  tmp->BPred() = BPred;
+      	  tmp->BDot() = BDot;
+      	  tmp->curlB() = curlB;
+      	  tmp->divB() = divB;
+      	  tmp->BClean() = BClean;
+      	  tmp->BCleanPred() = BCleanPred;
+      	  tmp->BCleanDot() = BCleanDot;
+#endif
+#ifdef ISPH
+          tmp->IgrD() = IgrD;
+          tmp->IgrOD() = IgrOD;
+	  tmp->IgD() = IgD;
+#endif
+#if defined(PHYSVISC) || defined(RECONSTRUCTION)
+          tmp->dvdxD() = dvdxD;
+          tmp->dvdxOD() = dvdxOD;
+#ifdef RECONSTRUCTION
+          tmp->dudxD() = dudxD;
+#ifdef MHD
+          tmp->dBdxD() = dBdxD;
+          tmp->dBdxUOD() = dBdxUOD;
+	  tmp->dBdxLOD() = dBdxLOD;
+#endif
+#endif
+#endif
+#ifdef SPIN
+          tmp->Lerr() = Lerr;
+          tmp->LerrPred() = LerrPred;
+	tmp->LerrDot() = LerrDot;
+#endif
+#ifdef HYPCOND
+          tmp->QCondPred() = QCondPred;
+#endif
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+          tmp->fDivv_PdV() = fDivv_PdV;
+#endif
+#ifdef CORRPARTITION
+          tmp->fDensityQ() = fDensityQ;
+          tmp->fDensity0() = fDensity0;
+          tmp->divr() = divr;
+          tmp->faceNorm() = faceNorm;
+	  tmp->fDivvCGradH() = fDivvCGradH;
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+          tmp->sErr() = sErr;
+          tmp->sErrPred() = sErrPred;
+          tmp->dsErr() = dsErr;
+          tmp->duErrDot() = duErrDot;
+          tmp->uErrC() = uErrC;
+#endif
+#endif
+#ifdef CHECKQUALITY
+              tmp->E1() = E1;
+              tmp->Q0() = Q0;
+              tmp->E0() = E0;
 #endif
 	  tmp->curlv() = curlv;
 	  tmp->u() = u;
@@ -848,7 +1418,9 @@ class ExternalSmoothParticle {
       tmp->uHotPred() = uHotPred;
       tmp->uHotDot() = uHotDot;
       tmp->massHot() = massHot;
+#ifdef DENSITYU
       tmp->fDensityU() = fDensityU;
+#endif
       tmp->fThermalCond() = fThermalCond;
       tmp->fPromoteSum() = fPromoteSum;
       tmp->fPromoteSumuPred() = fPromoteSumuPred;
@@ -882,6 +1454,16 @@ class ExternalSmoothParticle {
     p | dtNew;
 #endif
     p | treeAcceleration;
+#ifdef FDM
+    p | fdmGrad;
+#ifdef FDM_DEBUG
+    p | fdmAcc;
+#endif
+    p | fdmEDot;
+    p | fdmDvD;
+    p | fdmDvOD;
+    p | fdmZeta;
+#endif
     p | mumax;
     p | PdV;
     p | uDotPdV;
@@ -889,13 +1471,69 @@ class ExternalSmoothParticle {
     p | uDotDiff;
     p | c;
     p | PoverRho2;
-    p | BalsaraSwitch;
     p | fBallMax;
-#ifdef CULLENALPHA
+    p | vSig;
+ #if defined(CULLENALPHA) || defined(CORRPARTITION)
     p | CullenAlpha;
     p | TimeDivV;
+#endif
+#ifdef CULLENALPHA
     p | dvds;
     p | dvds_old;
+#endif
+#ifdef MHD
+    p | B;
+    p | BPred;
+    p | BDot;
+    p | curlB;
+    p | divB;
+    p | BClean;
+    p | BCleanPred;
+    p | BCleanDot;
+#endif
+#ifdef ISPH
+    p | IgrD;
+    p | IgrOD;
+    p | IgD;
+#endif
+#if defined(PHYSVISC) || defined(RECONSTRUCTION)
+    p | dvdxD;
+    p | dvdxOD;
+#ifdef RECONSTRUCTION
+    p | dudxD;
+#ifdef MHD
+    p | dBdxD;
+    p | dBdxUOD;
+    p | dBdxLOD;
+#endif
+#endif
+#endif
+#ifdef SPIN
+    p | Lerr;
+    p | LerrPred;
+    p | LerrDot;
+#endif
+#ifdef HYPCOND
+    p | QCondPred;
+#endif
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+    p | fDivv_PdV;
+#endif
+#ifdef CORRPARTITION
+    p | fDensityQ;
+    p | fDensity0;
+    p | fDivvCGradH;
+    p | divr;
+    p | faceNorm;
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+    p | sErr; p | sErrPred; p | dsErr;
+    p | duErrDot; p | uErrC;
+#endif
+#endif
+#ifdef CHECKQUALITY
+    p | Q0;
+    p | E1;
+    p | E0;
 #endif
     p | u;
     p | uPred;
@@ -918,7 +1556,9 @@ class ExternalSmoothParticle {
     p | uHotPred;
     p | uHotDot;
     p | massHot;
+#ifdef DENSITYU
     p | fDensityU;
+#endif
     p | fThermalCond;
     p | fPromoteSum;
     p | fPromoteSumuPred;

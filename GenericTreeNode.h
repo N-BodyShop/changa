@@ -54,6 +54,7 @@ namespace Tree {
   extern int numEmptyNodes;
 
 class NodePool;
+struct SplitHints;
 
 /// @brief Base class for tree nodes
   class GenericTreeNode {
@@ -96,6 +97,10 @@ class NodePool;
     GenericTreeNode* parent;
     /// The axis-aligned bounding box of this node
     OrientedBox<cosmoType> boundingBox;
+    /// The box of the gravity-active particles beneath this local node in
+    /// the current gravity calculation (-actbox): the target box of
+    /// the opening tests
+    OrientedBox<cosmoType> activeBox;
     /// The bounding box including search balls of this node
     OrientedBox<double> bndBoxBall;
     /// Mask of particle types contatained in this node
@@ -208,7 +213,8 @@ class NodePool;
 
     /// \brief construct the children of the "this" node following the
     /// given logical criteria (Oct/Orb)
-    virtual void makeOctChildren(GravityParticle *part, int totalPart, int level, NodePool *pool = NULL) = 0;
+    virtual void makeOctChildren(GravityParticle *part, int totalPart, int level, NodePool *pool = NULL,
+                                 SplitHints *hints = NULL) = 0;
     virtual void makeOrbChildren(GravityParticle *part, int totalPart, int level, int rootsLevel, bool (*compFnPtr[])(GravityParticle, GravityParticle), bool spatial, NodePool *pool = NULL) = 0;
 
     /// get the top nodes corresponding to a particular number of
@@ -236,8 +242,14 @@ class NodePool;
       iParticleTypes = 0;
       nSPH = 0;
       rungs = 0;
+#if defined(HEXADECAPOLE) && !defined(COOLING_MOLECULARH)
+      moments.addParticles(&part[firstParticle],
+                           lastParticle - firstParticle + 1);
+#endif
       for (int i = firstParticle; i <= lastParticle; ++i) {
+#if !defined(HEXADECAPOLE) || defined(COOLING_MOLECULARH)
         moments += part[i];
+#endif
         boundingBox.grow(part[i].position);
 	if(TYPETest(&part[i], TYPE_GAS)) {
 	    double fBallMax = part[i].fBallMax();
@@ -332,15 +344,20 @@ class BinaryTreeNode;
 class NodePool {
     int next;
     int szPool;
-    /// list of allocated pool blocks.
-    std::list<BinaryTreeNode *> pools;
+    /// allocated pool blocks.
+    std::vector<BinaryTreeNode *> pools;
+    /// number of blocks in use; nodes are given out from the last of them
+    size_t iBlock;
 public:
     NodePool() {
         next = szPool = 128;  // Determines the size of the pools
+        iBlock = 0;
     }
     ~NodePool();
     /// give out one node from the pool, allocating a new pool block if needed.
     BinaryTreeNode *alloc_one();
+    /// Give out the nodes again from the first block, for a new tree.
+    void reset() { next = szPool; iBlock = 0; }
     BinaryTreeNode *alloc_one(NodeKey k, NodeType type, int first,
 			      int nextlast, BinaryTreeNode *p);
 
@@ -350,6 +367,68 @@ public:
       @todo XXX: Make this lookup a hash table, so we get O(1) behavior instead of O(log N).
   */
   typedef std::map<NodeKey, GenericTreeNode *> NodeLookupType;
+
+  /// @brief The split points that a TreePiece's tree build searched for
+  /// (BinaryTreeNode::makeOctChildren()), in build order.  When the keys and
+  /// order of the particles are those of the previous build, the build
+  /// replays them instead of searching; each replayed split is checked
+  /// against the keys, so the tree is the searched one either way.
+  struct SplitHints {
+      std::vector<int> split; ///< particle index of each searched split
+      size_t next = 0;        ///< next split to replay
+      bool bReplay = false;   ///< replaying (else recording)
+  };
+
+  /// @brief The table of the nodes of a TreePiece's tree by key: open
+  /// addressing with linear probing.  clear() keeps the storage, so the
+  /// tree builds of later steps allocate nothing.  Key 0 is no node key.
+  class NodeKeyTable {
+      std::vector<std::pair<NodeKey, GenericTreeNode *> > slots;
+      size_t nUsed;
+      size_t slot(NodeKey k) const {
+          return (size_t)((k*0x9E3779B97F4A7C15ULL) >> 32) & (slots.size() - 1);
+      }
+      void grow() {
+          std::vector<std::pair<NodeKey, GenericTreeNode *> > old(
+              slots.empty() ? 256 : 2*slots.size(),
+              std::make_pair((NodeKey)0, (GenericTreeNode *)NULL));
+          old.swap(slots);
+          for(size_t i = 0; i < old.size(); i++)
+              if(old[i].first != 0) {
+                  size_t s = slot(old[i].first);
+                  while(slots[s].first != 0) s = (s + 1) & (slots.size() - 1);
+                  slots[s] = old[i];
+              }
+      }
+  public:
+      NodeKeyTable() : nUsed(0) {}
+      /// The entry of key k, NULL if new
+      GenericTreeNode *&operator[](NodeKey k) {
+          if(2*(nUsed + 1) > slots.size()) grow();
+          size_t s = slot(k);
+          while(slots[s].first != 0 && slots[s].first != k)
+              s = (s + 1) & (slots.size() - 1);
+          if(slots[s].first == 0) { slots[s].first = k; nUsed++; }
+          return slots[s].second;
+      }
+      /// The node of key k, NULL if none
+      GenericTreeNode *find(NodeKey k) const {
+          if(slots.empty()) return NULL;
+          size_t s = slot(k);
+          while(slots[s].first != 0) {
+              if(slots[s].first == k) return slots[s].second;
+              s = (s + 1) & (slots.size() - 1);
+          }
+          return NULL;
+      }
+      void clear() {
+          if(nUsed == 0) return;
+          std::fill(slots.begin(), slots.end(),
+                    std::make_pair((NodeKey)0, (GenericTreeNode *)NULL));
+          nUsed = 0;
+      }
+      size_t size() const { return nUsed; }
+  };
 
   /** @brief A TreeNode with two children */
   class BinaryTreeNode : public GenericTreeNode {
@@ -490,7 +569,7 @@ public:
     ///   4. Pointer to particles is assigned.
     ///
     void makeOctChildren(GravityParticle *part, int totalPart, int level,
-			 NodePool *pool=NULL) {
+			 NodePool *pool=NULL, SplitHints *hints=NULL) {
       if(pool) {
 	  children[0] = pool->alloc_one();
 	  children[1] = pool->alloc_one();
@@ -589,10 +668,31 @@ public:
           // the splitting point is somewhere in the middle
           // The following statement finds the first particle with
           // splitting bit (see the variable 'mask' above) set.
-	  GravityParticle *splitParticle = std::lower_bound(&part[firstParticle],
-			&part[lastParticle+1],
-			(GravityParticle)(part[lastParticle].key
-					  & ((~ (SFC::Key)0) << ((SFC::KeyBits-1)-level))));
+	  const SFC::Key splitKey = part[lastParticle].key
+	      & ((~ (SFC::Key)0) << ((SFC::KeyBits-1)-level));
+	  GravityParticle *splitParticle = NULL;
+	  if(hints != NULL && hints->bReplay) {
+	      // the split of the previous build, if it still is the first
+	      // particle with the splitting bit set
+	      if(hints->next < hints->split.size()) {
+		  const int s = hints->split[hints->next];
+		  if(s > firstParticle && s <= lastParticle
+		     && part[s-1].key < splitKey && !(part[s].key < splitKey)) {
+		      splitParticle = &part[s];
+		      hints->next++;
+		  }
+	      }
+	      if(splitParticle == NULL) {
+		  // record from here on: the splits so far were this build's
+		  hints->split.resize(hints->next);
+		  hints->bReplay = false;
+	      }
+	  }
+	  if(splitParticle == NULL) {
+	      splitParticle = std::lower_bound(&part[firstParticle],
+			&part[lastParticle+1], (GravityParticle)splitKey);
+	      if(hints != NULL) hints->split.push_back(splitParticle - part);
+	  }
 	  children[0]->lastParticle = splitParticle - part - 1;
 	  children[1]->firstParticle = splitParticle - part;
 	  children[0]->particleCount = children[0]->lastParticle - firstParticle + 1;
@@ -879,20 +979,20 @@ public:
 
 inline
 NodePool::~NodePool() {
-        while(!pools.empty()) {
-            delete [] pools.front();
-            pools.pop_front();
-            }
+        for(size_t i = 0; i < pools.size(); i++)
+            delete [] pools[i];
         }
 
 inline BinaryTreeNode *
 NodePool::alloc_one() {
-        if(next >= szPool) { // need new pool block
-            BinaryTreeNode *nodes = new BinaryTreeNode[szPool];
+        if(next >= szPool) { // next pool block
+            if(iBlock == pools.size())
+                pools.push_back(new BinaryTreeNode[szPool]);
+            iBlock++;
             next = 0;
-            pools.push_front(nodes);
             }
-        return &pools.front()[next++];
+        // A node of an earlier tree starts out as a new one
+        return new (&pools[iBlock - 1][next++]) BinaryTreeNode();
         }
 
 inline BinaryTreeNode *
@@ -976,7 +1076,7 @@ NodePool::alloc_one(NodeKey k, NodeType type, int first, int nextlast,
 #endif
 
     void makeOctChildren(GravityParticle *part, int totalPart, int level,
-			 NodePool *pool = NULL) {}
+			 NodePool *pool = NULL, SplitHints *hints = NULL) {}
 
     void makeOrbChildren(GravityParticle *part, int totalPart, int level, int rootsLevel, bool (*compFnPtr[])(GravityParticle, GravityParticle), bool spatial,
 			 NodePool *pool = NULL) {}

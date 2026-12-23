@@ -9,6 +9,9 @@
 #include "collision.h"
 
 #include "externalForce.h"
+#ifdef OUTURBDRIVER
+#include "outurb.h"
+#endif
 
 /** @brief Hold parameters of the run.
  */
@@ -28,13 +31,18 @@ typedef struct parameters {
     int iWallRunTime;
     double dDelta;
     int bEpsAccStep;
+    int bEpsAccH;		/* gas acceleration step from h alone */
     int bGravStep;
     int bKepStep;
     double dEta;
     int nTruncateRung;
+    int bSingleStep;            /* All particles use the smallest timestep */
     int iMaxRung;
 #ifdef CUDA
     int nGpuMinParts;
+#ifdef CUDACOOL
+    int nGpuGasMinParts;
+#endif
     int bGpuMemLogger;
     int bCpuMemLogger;
     double dHostPoolTargetCapacityGB;
@@ -44,6 +52,7 @@ typedef struct parameters {
     int bCannonical;
     int bKDK;
     int bDtAdjust;
+    int bDtLimitInit;		/* rung limiter between neighbours at the start */
     int bPeriodic;
     int nReplicas;
     double fPeriod;
@@ -53,16 +62,31 @@ typedef struct parameters {
     double dEwhCut;
     double dTheta;
     double dTheta2;
+    double dSoftQuadFrac;
     double daSwitchTheta;
     int iOrder;
     int bConcurrentSph;
     double dFracNoDomainDecomp;
+    double dFracNoTPReplication;
+    int bNodeShuffle;
 #ifdef PUSH_GRAVITY
-    double dFracPushParticles;
+    double dPushPerProcess;	/* not in checkpoints: set on restart */
+    double dPushActives;	/* not in checkpoints: set on restart */
 #endif
+    int bCoolCkLoop;		/* not in checkpoints: set on restart */
+    int bFuseSubsteps;		/* not in checkpoints: set on restart */
+    int nMaxStaleKeys;		/* not in checkpoints: set on restart */
+    int bFBCkLoop;		/* not in checkpoints: set on restart */
+    int bShareSmoothWalk;	/* not in checkpoints: set on restart */
+    int bCompactSph;		/* not in checkpoints: set on restart */
+    int nBallQueryMax;		/* not in checkpoints: set on restart */
     CSM csm;			/* cosmo parameters */
     double dRedTo;
     double dGlassDamper;
+#ifdef ISOR
+    double dDiskHr;  /* ISOR EOS: cs = dDiskHr (R_cyl + 0.001)^-dDiskq */
+    double dDiskq;
+#endif
     /*
      * GrowMass parameters
      */
@@ -82,6 +106,12 @@ typedef struct parameters {
     int bGasIsothermal;
     int bGasCooling;
     int nSmooth;
+    int nSmoothMin;
+    int nSmoothMax;
+    int nInitCorrIter;
+    double facQ;
+    double dFacQf;
+    double dFacQuplim;
     COOLPARAM CoolParam;
     double dMaxEnergy;
     double dhMinOverSoft;
@@ -93,6 +123,39 @@ typedef struct parameters {
     double dConstAlpha;
     double dConstBeta;
     double dConstAlphaMax;
+#ifdef CORRPARTITION_AV
+    int bVariableAlpha;   /* the AV and resistivity switch */
+    double dAlphaMin;     /* AV alpha where the switch is off */
+    double dQRateMin;     /* switch ramp in the rate of change of the partition */
+    double dQRateMax;
+    double dTauAlpha;     /* switch decay time h/(dTauAlpha vSig) */
+    double dMagDiffLinMin;/* linear resistivity where the switch is off */
+#endif
+#ifdef PHYSVISC
+    double dPhysViscEta;  /* physical shear viscosity (alpha with PHYSALPHA) */
+    double dPhysViscXi;   /* physical bulk viscosity */
+#endif
+    double dMagDiffLin;
+    int bMHDFluxCorrect;  /* periodic boxes: restore the net flux sum V B to its target after each global step */
+    int iMHDFluxCorrectWeight; /* the correction dB_a = lambda w_a: w = |B_a| (0) or 1 (1, uniform) */
+    double dMagDiffTurb;
+    double dMagDiffShock;
+    int iMagDiffSpeed;
+    double dMHDPsidecFac;
+    double dMHDCleanFac;
+    int bDivBClean;
+    double dDivBCleanTarget;
+    int nDivBCleanIterMax;
+    int iDivBCleanInterval;
+    double dDivBCleanOverMax;
+    int iDivBCleanCrit;
+    double dDivBCleanCourant;
+    double dDivBCleanSigma;
+    double dDivBCleanLoadMax;
+    int iDivBCleanSolver;
+    double dDivBCleanChebKappa;
+    double dDivBCleanChebBound;
+    int bDivBCleanSaveNbr;
     double dConstGamma;
     double dMeanMolWeight;
     double dErgPerGmUnit;
@@ -105,10 +168,11 @@ typedef struct parameters {
     int bSphStep;
     int bFastGas;
     double dFracFastGas;
-    int bViscosityLimiter;
-    int iViscosityLimiter;
-    int bViscosityLimitdt;
+    int nMarkGatherMax;
+    int iPressureGather;
+    double dFracPressureGather;
     double dEtaCourant;
+    double dEtaStiff;           ///< ISPH stiffness step: dt <= dEtaStiff/omega
     double dEtaDiffusion;
     double dEtauDot;
     int bStarForm;
@@ -122,12 +186,21 @@ typedef struct parameters {
     double dThermalCondCoeffCode;
     double dThermalCond2CoeffCode;
     double dEvapMinTemp;
+#ifdef SUPERBUBBLE
+    int bThermalCondLinearCodeUnits;
+#endif
+#ifdef HYPCOND
+    double dThermalCondTau;
+#endif
     double dEvapCoeff;
     double dEvapCoeffCode;
     int iRandomSeed;            /* Seed for random numbers */
     int bDoExternalForce;
     int bDoExternalGravity;
     ExternalForce externalForce;
+#ifdef OUTURBDRIVER
+    OUTurbParam outurb;
+#endif
 #ifdef COLLISION
     int bCollision;
     Collision collision;
@@ -140,6 +213,20 @@ typedef struct parameters {
     double dSIDMSigma;
     double dSIDMVariable;
     
+#ifdef FDM
+    // Fuzzy dark matter quantum pressure (FDM.cpp)
+    int bFDM;
+    double dFDMMass_eV;     ///< boson mass in eV
+    double dEtaFDM;         ///< timestep dt = dEtaFDM a^2 h^2 m/hbar
+    int nSmoothFDM;         ///< FDM neighbour number, separate from the gas nSmooth (0 on input = nSmooth)
+    double dFDMFacQf;       ///< gradient volume weight, as dFacQf
+    int iFDMHMode;          ///< h: 0 KNN, 1 rho h^3 Newton, 2 Newton + Omega (gravity zeta with bFDMSoftH)
+    int bFDMSoftH;          ///< dark softening = h, set after the density pass, before gravity (iFDMHMode >= 1)
+    int bFDMDiss;           ///< Hopkins-type pair dissipation on the reconstructed velocity jump; energy into fdmE, which acts as the pressure (2/3) rho e
+    double dFDMDissAlpha;   ///< bFDMDiss strength: face pressure alpha rho_bar c |w|/2
+    double dFDMDissCap;     ///< bFDMDiss cap: face pressure <= dFDMDissCap x the quantum stress along the pair
+    double dFDMHbarOverM;   ///< hbar/m in code units (derived)
+#endif
     //
     // Output parameters
     //
@@ -188,12 +275,17 @@ inline void operator|(PUP::er &p, Parameters &param) {
     p|param.iWallRunTime;
     p|param.dDelta;
     p|param.bEpsAccStep;
+    p|param.bEpsAccH;
     p|param.bGravStep;
     p|param.bKepStep;
     p|param.dEta;
     p|param.nTruncateRung;
+    p|param.bSingleStep;
 #ifdef CUDA
     p|param.nGpuMinParts;
+#ifdef CUDACOOL
+    p|param.nGpuGasMinParts;
+#endif
     p|param.bGpuMemLogger;
     p|param.bCpuMemLogger;
     p|param.dHostPoolTargetCapacityGB;
@@ -204,6 +296,7 @@ inline void operator|(PUP::er &p, Parameters &param) {
     p|param.bCannonical;
     p|param.bKDK;
     p|param.bDtAdjust;
+    p|param.bDtLimitInit;
     p|param.bPeriodic;
     p|param.nReplicas;
     p|param.fPeriod;
@@ -213,17 +306,21 @@ inline void operator|(PUP::er &p, Parameters &param) {
     p|param.dEwhCut;
     p|param.dTheta;
     p|param.dTheta2;
+    p|param.dSoftQuadFrac;
     p|param.daSwitchTheta;
     p|param.iOrder;
     p|param.bConcurrentSph;
     p|param.dFracNoDomainDecomp;
-#ifdef PUSH_GRAVITY
-    p|param.dFracPushParticles;
-#endif
+    p|param.dFracNoTPReplication;
+    p|param.bNodeShuffle;
     if(p.isUnpacking())
  	csmInitialize(&param.csm);
     p|*param.csm;
     p|param.dGlassDamper;
+#ifdef ISOR
+    p|param.dDiskHr;
+    p|param.dDiskq;
+#endif
     p|param.dRedTo;
     p|param.bDynGrowMass;
     p|param.nGrowMass;
@@ -237,11 +334,18 @@ inline void operator|(PUP::er &p, Parameters &param) {
     p|param.bGasIsothermal;
     p|param.bGasCooling;
     p|param.nSmooth;
+    p|param.nSmoothMin;
+    p|param.nSmoothMax;
+    p|param.nInitCorrIter;
+    p|param.facQ;
+    p|param.dFacQf;
+    p|param.dFacQuplim;
     p((char *)&param.CoolParam, sizeof(param.CoolParam));
     p|param.bFastGas;
     p|param.dFracFastGas;
-    p|param.bViscosityLimiter;
-    p|param.iViscosityLimiter;
+    p|param.nMarkGatherMax;
+    p|param.iPressureGather;
+    p|param.dFracPressureGather;
     p|param.dMaxEnergy;
     p|param.dhMinOverSoft;
     p|param.dResolveJeans;
@@ -252,6 +356,39 @@ inline void operator|(PUP::er &p, Parameters &param) {
     p|param.dConstAlpha;
     p|param.dConstBeta;
     p|param.dConstAlphaMax;
+#ifdef CORRPARTITION_AV
+    p|param.bVariableAlpha;
+    p|param.dAlphaMin;
+    p|param.dQRateMin;
+    p|param.dQRateMax;
+    p|param.dTauAlpha;
+    p|param.dMagDiffLinMin;
+#endif
+#ifdef PHYSVISC
+    p|param.dPhysViscEta;
+    p|param.dPhysViscXi;
+#endif
+    p|param.dMagDiffLin;
+    p|param.bMHDFluxCorrect;
+    p|param.iMHDFluxCorrectWeight;
+    p|param.dMagDiffTurb;
+    p|param.dMagDiffShock;
+    p|param.iMagDiffSpeed;
+    p|param.dMHDPsidecFac;
+    p|param.dMHDCleanFac;
+    p|param.bDivBClean;
+    p|param.dDivBCleanTarget;
+    p|param.nDivBCleanIterMax;
+    p|param.iDivBCleanInterval;
+    p|param.dDivBCleanOverMax;
+    p|param.iDivBCleanCrit;
+    p|param.dDivBCleanCourant;
+    p|param.dDivBCleanSigma;
+    p|param.dDivBCleanLoadMax;
+    p|param.iDivBCleanSolver;
+    p|param.dDivBCleanChebKappa;
+    p|param.dDivBCleanChebBound;
+    p|param.bDivBCleanSaveNbr;
     p|param.dConstGamma;
     p|param.dMeanMolWeight;
     p|param.dErgPerGmUnit;
@@ -262,8 +399,8 @@ inline void operator|(PUP::er &p, Parameters &param) {
     p|param.dMetalDiffusionCoeff;
     p|param.bConstantDiffusion;
     p|param.bSphStep;
-    p|param.bViscosityLimitdt;
     p|param.dEtaCourant;
+    p|param.dEtaStiff;
     p|param.dEtaDiffusion;
     p|param.dEtauDot;
     p|param.bStarForm;
@@ -281,11 +418,20 @@ inline void operator|(PUP::er &p, Parameters &param) {
     p|param.dThermalCondCoeffCode;
     p|param.dThermalCond2CoeffCode;
     p|param.dEvapMinTemp;
+#ifdef SUPERBUBBLE
+    p|param.bThermalCondLinearCodeUnits;
+#endif
+#ifdef HYPCOND
+    p|param.dThermalCondTau;
+#endif
     p|param.dEvapCoeff;
     p|param.dEvapCoeffCode;
     p|param.bDoExternalForce;
     p|param.bDoExternalGravity;
     p|param.externalForce;
+#ifdef OUTURBDRIVER
+    p|param.outurb;
+#endif
 #ifdef COLLISION
     p|param.bCollision;
     p|param.collision;
@@ -295,6 +441,19 @@ inline void operator|(PUP::er &p, Parameters &param) {
     p|param.dSIDMSigma;
     p|param.iSIDMSelect;
     p|param.dSIDMVariable;
+#ifdef FDM
+    p|param.bFDM;
+    p|param.dFDMMass_eV;
+    p|param.dEtaFDM;
+    p|param.nSmoothFDM;
+    p|param.dFDMFacQf;
+    p|param.iFDMHMode;
+    p|param.bFDMSoftH;
+    p|param.bFDMDiss;
+    p|param.dFDMDissAlpha;
+    p|param.dFDMDissCap;
+    p|param.dFDMHbarOverM;
+#endif
     p|param.bStandard;
     p|param.bDoublePos;
     p|param.bDoubleVel;

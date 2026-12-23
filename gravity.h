@@ -4,10 +4,12 @@
 #include "TreeNode.h"
 #include "GenericTreeNode.h"
 #include "Space.h"
-#include "SSEdefs.h"
+#include "SimdUtils.h"
 
 extern cosmoType theta;
 extern cosmoType thetaMono;
+extern double dSoftQuadFrac;
+extern int gravActiveBox;
 
 /*
 ** see (A1) and (A2) of TREESPH: A UNIFICATION OF SPH WITH THE 
@@ -17,90 +19,43 @@ extern cosmoType thetaMono;
 ** Higher derivative terms c and d for use with quadrupole spline
 ** softening (Joachim Stadel, Dec. 94).
 */
-#if !CMK_SSE
+//
+// One version for vectors (T = SimdCosmo) and scalars (T = cosmoType):
+// the branches are computed only when a lane needs them and then selected.
+//
+template <class T>
 inline
-void SPLINEQ(cosmoType invr,cosmoType r2,cosmoType twoh,cosmoType& a,
-	     cosmoType& b,cosmoType& c,cosmoType& d)
+void SPLINEQ(T invr, T r2, T twoh, T& a, T& b, T& c, T& d)
 {
-  cosmoType u,dih,dir=(invr);
-  if ((r2) < (twoh)*(twoh)) {
-    dih = COSMO_CONST(2.0)/(twoh);
-    u = dih/dir;
-    if (u < COSMO_CONST(1.0)) {
-      a = dih*(COSMO_CONST(7.0)/COSMO_CONST(5.0) 
-	       - COSMO_CONST(2.0)/COSMO_CONST(3.0)*u*u 
-	       + COSMO_CONST(3.0)/COSMO_CONST(10.0)*u*u*u*u
-	       - COSMO_CONST(1.0)/COSMO_CONST(10.0)*u*u*u*u*u);
-      b = dih*dih*dih*(COSMO_CONST(4.0)/COSMO_CONST(3.0) 
-		       - COSMO_CONST(6.0)/COSMO_CONST(5.0)*u*u 
-		       + COSMO_CONST(1.0)/COSMO_CONST(2.0)*u*u*u);
-      c = dih*dih*dih*dih*dih*(COSMO_CONST(12.0)/COSMO_CONST(5.0) 
-			       - COSMO_CONST(3.0)/COSMO_CONST(2.0)*u);
-      d = COSMO_CONST(3.0)/COSMO_CONST(2.0)*dih*dih*dih*dih*dih*dih*dir;
-    }
-    else {
-      a = COSMO_CONST(-1.0)/COSMO_CONST(15.0)*dir 
-	+ dih*(COSMO_CONST(8.0)/COSMO_CONST(5.0) 
-	       - COSMO_CONST(4.0)/COSMO_CONST(3.0)*u*u + u*u*u
-	       - COSMO_CONST(3.0)/COSMO_CONST(10.0)*u*u*u*u 
-	       + COSMO_CONST(1.0)/COSMO_CONST(30.0)*u*u*u*u*u);
-      b = COSMO_CONST(-1.0)/COSMO_CONST(15.0)*dir*dir*dir 
-	+ dih*dih*dih*(COSMO_CONST(8.0)/COSMO_CONST(3.0) - COSMO_CONST(3.0)*u 
-		       + COSMO_CONST(6.0)/COSMO_CONST(5.0)*u*u 
-		       - COSMO_CONST(1.0)/COSMO_CONST(6.0)*u*u*u);
-      c = COSMO_CONST(-1.0)/COSMO_CONST(5.0)*dir*dir*dir*dir*dir 
-	+ COSMO_CONST(3.0)*dih*dih*dih*dih*dir
-	+ dih*dih*dih*dih*dih*(COSMO_CONST(-12.0)/COSMO_CONST(5.0) 
-			       + COSMO_CONST(1.0)/COSMO_CONST(2.0)*u);
-      d = -dir*dir*dir*dir*dir*dir*dir
-	+ COSMO_CONST(3.0)*dih*dih*dih*dih*dir*dir*dir
-	- COSMO_CONST(1.0)/COSMO_CONST(2.0)*dih*dih*dih*dih*dih*dih*dir;
-    }
-  }
-  else {
-    a = dir;
-    b = a*a*a;
-    c = COSMO_CONST(3.0)*b*a*a;
-    d = COSMO_CONST(5.0)*c*a*a;
-  }
-}
-#else
-inline
-void SPLINEQ(SSEcosmoType invr, SSEcosmoType r2, SSEcosmoType twoh,
-	     SSEcosmoType& a, SSEcosmoType& b, 
-	     SSEcosmoType& c, SSEcosmoType& d)
-{
-  SSEcosmoType dir;
+  T dir;
   dir = invr; 
-  SSEcosmoType select0 = r2 < twoh * twoh;
-  int compare0 = movemask(select0);
+  auto select0 = r2 < twoh * twoh;
   // make common case fast, at the cost of some redundant code
   //   in the infrequent case
-  if (!compare0) {
+  if (none_of(select0)) {
     a = dir;
     b = a*a*a;
     c = COSMO_CONST(3.0)*b*a*a;
     d = COSMO_CONST(5.0)*c*a*a;
   }
   else {
-    SSEcosmoType u, dih; 
-    SSEcosmoType select1; 
-    SSEcosmoType a0,b0,c0,d0,a1,b1,c1,d1,a2,b2,c2,d2;
-    int compare1; 
+    T u, dih; 
+    // a branch that is not computed is not selected below
+    T a0 = 0, b0 = 0, c0 = 0, d0 = 0, a1 = 0, b1 = 0, c1 = 0, d1 = 0;
+    T a2 = 0, b2 = 0, c2 = 0, d2 = 0;
 
     dih = COSMO_CONST(2.0)/twoh;
     u = dih/dir;
 
-    if ((~compare0) & cosmoMask) {
+    if (!all_of(select0)) {
       a0 = dir;
       b0 = a0*a0*a0;
       c0 = COSMO_CONST(3.0)*b0*a0*a0;
       d0 = COSMO_CONST(5.0)*c0*a0*a0;
     }
 
-    select1 = u < COSMO_CONST(1.0);
-    compare1 = movemask(select1);
-    if (compare1) {
+    auto select1 = u < COSMO_CONST(1.0);
+    if (any_of(select1)) {
       a1 = dih*(COSMO_CONST(7.0)/COSMO_CONST(5.0) 
 	       - COSMO_CONST(2.0)/COSMO_CONST(3.0)*u*u 
 	       + COSMO_CONST(3.0)/COSMO_CONST(10.0)*u*u*u*u
@@ -112,7 +67,7 @@ void SPLINEQ(SSEcosmoType invr, SSEcosmoType r2, SSEcosmoType twoh,
 			       - COSMO_CONST(3.0)/COSMO_CONST(2.0)*u);
       d1 = COSMO_CONST(3.0)/COSMO_CONST(2.0)*dih*dih*dih*dih*dih*dih*dir;
     }  
-    if ((~compare1) & cosmoMask) {
+    if (!all_of(select1)) {
       a2 = COSMO_CONST(-1.0)/COSMO_CONST(15.0)*dir 
 	+ dih*(COSMO_CONST(8.0)/COSMO_CONST(5.0) 
 	       - COSMO_CONST(4.0)/COSMO_CONST(3.0)*u*u + u*u*u
@@ -131,87 +86,41 @@ void SPLINEQ(SSEcosmoType invr, SSEcosmoType r2, SSEcosmoType twoh,
 	- COSMO_CONST(1.0)/COSMO_CONST(2.0)*dih*dih*dih*dih*dih*dih*dir;
     }
 
-    a = andnot(select0, a0) 
-      | (select0 & ((select1 & a1) | andnot(select1, a2))); 
-    b = andnot(select0, b0) 
-      | (select0 & ((select1 & b1) | andnot(select1, b2))); 
-    c = andnot(select0, c0) 
-      | (select0 & ((select1 & c1) | andnot(select1, c2))); 
-    d = andnot(select0, d0) 
-      | (select0 & ((select1 & d1) | andnot(select1, d2))); 
+    a = select(select0, select(select1, a1, a2), a0);
+    b = select(select0, select(select1, b1, b2), b0);
+    c = select(select0, select(select1, c1, c2), c0);
+    d = select(select0, select(select1, d1, d2), d0);
   }
 }
-#endif
 
-#if !CMK_SSE
+template <class T>
 inline
-void SPLINE(cosmoType r2, cosmoType twoh, cosmoType &a, cosmoType &b)
+void SPLINE(T r2, T twoh, T &a, T &b)
 {
-  cosmoType r, u,dih,dir;
+  T r;
   r = sqrt(r2);
-
-  if (r < (twoh)) {
-    dih = COSMO_CONST(2.0)/(twoh);
-    u = r*dih;
-    if (u < COSMO_CONST(1.0)) {
-      a = dih*(COSMO_CONST(7.0)/COSMO_CONST(5.0) 
-	       - COSMO_CONST(2.0)/COSMO_CONST(3.0)*u*u 
-	       + COSMO_CONST(3.0)/COSMO_CONST(10.0)*u*u*u*u
-	       - COSMO_CONST(1.0)/COSMO_CONST(10.0)*u*u*u*u*u);
-      b = dih*dih*dih*(COSMO_CONST(4.0)/COSMO_CONST(3.0) 
-		       - COSMO_CONST(6.0)/COSMO_CONST(5.0)*u*u 
-		       + COSMO_CONST(1.0)/COSMO_CONST(2.0)*u*u*u);
-    }
-    else {
-      dir = COSMO_CONST(1.0)/r;
-      a = COSMO_CONST(-1.0)/COSMO_CONST(15.0)*dir 
-	+ dih*(COSMO_CONST(8.0)/COSMO_CONST(5.0) 
-	       - COSMO_CONST(4.0)/COSMO_CONST(3.0)*u*u + u*u*u
-	       - COSMO_CONST(3.0)/COSMO_CONST(10.0)*u*u*u*u 
-	       + COSMO_CONST(1.0)/COSMO_CONST(30.0)*u*u*u*u*u);
-      b = COSMO_CONST(-1.0)/COSMO_CONST(15.0)*dir*dir*dir 
-	+ dih*dih*dih*(COSMO_CONST(8.0)/COSMO_CONST(3.0) - COSMO_CONST(3.0)*u 
-		       + COSMO_CONST(6.0)/COSMO_CONST(5.0)*u*u 
-		       - COSMO_CONST(1.0)/COSMO_CONST(6.0)*u*u*u);
-    }
-  }
-  else {
-    a = COSMO_CONST(1.0)/r;
-    b = a*a*a;
-  }
-}
-#else 
-inline
-void SPLINE(SSEcosmoType r2, SSEcosmoType twoh, 
-	    SSEcosmoType &a, SSEcosmoType &b)
-{
-  SSEcosmoType r;
-  r = sqrt(r2);
-  SSEcosmoType select0 = r < twoh;
-  int compare0 = movemask(select0);
+  auto select0 = r < twoh;
   // make common case fast, at the cost of some redundant code
   //   in the infrequent case
-  if (!compare0) {
+  if (none_of(select0)) {
     a = COSMO_CONST(1.0)/r; 
     b = a * a * a; 
   }
   else {
-    SSEcosmoType u, dih, dir; 
-    SSEcosmoType a0, b0, a1, b1, a2, b2;
-    SSEcosmoType select1; 
-    int compare1; 
+    T u, dih, dir; 
+    // a branch that is not computed is not selected below
+    T a0 = 0, b0 = 0, a1 = 0, b1 = 0, a2 = 0, b2 = 0;
 
     dih = COSMO_CONST(2.0)/twoh;
     u = r * dih;
     
-    if ((~compare0) & cosmoMask) {
+    if (!all_of(select0)) {
       a0 = COSMO_CONST(1.0)/r; 
       b0 = a0 * a0 * a0; 
     }
 
-    select1 = u < COSMO_CONST(1.0);
-    compare1 = movemask(select1);
-    if (compare1) {
+    auto select1 = u < COSMO_CONST(1.0);
+    if (any_of(select1)) {
       a1 = dih*(COSMO_CONST(7.0)/COSMO_CONST(5.0) 
 		- COSMO_CONST(2.0)/COSMO_CONST(3.0)*u*u 
 		+ COSMO_CONST(3.0)/COSMO_CONST(10.0)*u*u*u*u
@@ -220,7 +129,7 @@ void SPLINE(SSEcosmoType r2, SSEcosmoType twoh,
 			- COSMO_CONST(6.0)/COSMO_CONST(5.0)*u*u 
 			+ COSMO_CONST(1.0)/COSMO_CONST(2.0)*u*u*u);     
     }
-    if ((~compare1) & cosmoMask) {
+    if (!all_of(select1)) {
       dir = COSMO_CONST(1.0)/r;
       a2 = COSMO_CONST(-1.0)/COSMO_CONST(15.0)*dir 
 	+ dih*(COSMO_CONST(8.0)/COSMO_CONST(5.0) 
@@ -233,13 +142,10 @@ void SPLINE(SSEcosmoType r2, SSEcosmoType twoh,
 		       - COSMO_CONST(1.0)/COSMO_CONST(6.0)*u*u*u);
     }
 
-    a = andnot(select0, a0) 
-      | (select0 & ((select1 & a1) | andnot(select1, a2))); 
-    b = andnot(select0, b0) 
-      | (select0 & ((select1 & b1) | andnot(select1, b2))); 
+    a = select(select0, select(select1, a1, a2), a0);
+    b = select(select0, select(select1, b1, b2), b0);
   }	
 }
-#endif
 
 //
 // Return true if the soften nodes overlap, or if the source node's
@@ -250,67 +156,118 @@ void SPLINE(SSEcosmoType r2, SSEcosmoType twoh,
 //
 inline
 int openSoftening(Tree::GenericTreeNode *node, Tree::GenericTreeNode *myNode,
-		  Vector3D<cosmoType> offset)
+		  const OrientedBox<cosmoType> &myBox, Vector3D<cosmoType> offset)
 {
   Sphere<cosmoType> s(node->moments.cm + offset, 2.0*node->moments.soft);
   Sphere<cosmoType> myS(myNode->moments.cm, 2.0*myNode->moments.soft);
   if(Space::intersect(myS, s))
       return true;
-  return Space::intersect(myNode->boundingBox, s);
+  return Space::intersect(myBox, s);
 }
+
+inline
+int openSoftening(Tree::GenericTreeNode *node, Tree::GenericTreeNode *myNode,
+		  Vector3D<cosmoType> offset)
+{
+  return openSoftening(node, myNode, myNode->boundingBox, offset);
+}
+
+#ifdef HEXADECAPOLE
+//
+// A well separated node whose softening overlaps the target is used whole,
+// as a softened quadrupole (nodeBucketForceSoftQuad), instead of being
+// opened, if its particles share one softening and its radius is at most
+// dSoftQuadFrac times the smallest particle softening of node and target.
+// Inside the softening the kernel varies on the scale of the softening,
+// so a node small against it is expanded accurately to second order.  A
+// node mixing softenings (e.g. dark matter and stars) has no one kernel:
+// with its mass weighted softening the small-softening particles come out
+// oversoftened and the large-softening ones undersoftened.
+//
+inline bool softQuadAccept(Tree::GenericTreeNode *node,
+                           Tree::GenericTreeNode *myNode)
+{
+  if(dSoftQuadFrac <= 0.0) return false;
+  if(node->moments.softMax > COSMO_CONST(1.01)*node->moments.softMin)
+      return false;
+  cosmoType eps = node->moments.softMin < myNode->moments.softMin
+      ? node->moments.softMin : myNode->moments.softMin;
+  return node->moments.getRadius() <= dSoftQuadFrac*eps;
+}
+#endif
 
 #ifdef CMK_VERSION_BLUEGENE
 static int forProgress = 0;
 #endif
 
-#if !CMK_SSE
-inline int partBucketForce(ExternalGravityParticle *part, 
-			   Tree::GenericTreeNode *req, 
-			   GravityParticle *particles, 
-			   Vector3D<cosmoType> offset, int activeRung) {
-  int computed = 0;
-  Vector3D<cosmoType> r;
-  cosmoType rsq;
-  cosmoType twoh, a, b;
+//
+// The active particles of a bucket as the force loops use them: arrays of
+// their coordinates, loaded once for all the interactions of a list and
+// stored back after them. The arrays are padded to a multiple of
+// simdCosmoWidth with a dummy particle (the first particle of the array
+// with zero softening), whose results are discarded.
+//
+struct GravTargets {
+  enum { nFields = 10, nInline = 64 };
+  int n;                          ///< number of active particles
+  GravityParticle **p;            ///< the active particles
+  cosmoType *x, *y, *z, *soft, *mass, *ax, *ay, *az, *pot, *dt;
+  cosmoType buf[nFields*nInline];
+  GravityParticle *pbuf[nInline];
+  std::vector<cosmoType> bigBuf;
+  std::vector<GravityParticle *> bigP;
 
-  for(int j = req->firstParticle; j <= req->lastParticle; ++j) {
-    if (particles[j].rung >= activeRung) {
-#ifdef CMK_VERSION_BLUEGENE
-      if (++forProgress > 200) {
-        forProgress = 0;
-#ifdef COSMO_EVENTS
-        traceUserEvents(networkProgressUE);
-#endif
-        CmiNetworkProgress();
-      }
-#endif
-      computed++;
-      r = offset + part->position - particles[j].position;
-      rsq = r.lengthSquared();
-      twoh = part->soft + particles[j].soft;
-      if(rsq != 0) {
-        SPLINE(rsq, twoh, a, b);
-	cosmoType idt2 = (particles[j].mass + part->mass)*b; // (timescale)^-2
-	// of interaction
-        particles[j].treeAcceleration += r * (b * part->mass);
-        particles[j].potential -= part->mass * a;
-	if(idt2 > particles[j].dtGrav)
-	  particles[j].dtGrav = idt2;
-      }
+  /// Load the particles of bucket req on rungs >= activeRung.
+  void load(GravityParticle *particles, Tree::GenericTreeNode *req,
+            int activeRung) {
+    const int nMax = req->lastParticle - req->firstParticle + simdCosmoWidth;
+    cosmoType *b = buf;
+    p = pbuf;
+    if(nMax > nInline) {
+      bigBuf.resize(nFields*nMax);
+      bigP.resize(nMax);
+      b = bigBuf.data();
+      p = bigP.data();
+    }
+    x = b; y = b + nMax; z = b + 2*nMax; soft = b + 3*nMax;
+    mass = b + 4*nMax; ax = b + 5*nMax; ay = b + 6*nMax; az = b + 7*nMax;
+    pot = b + 8*nMax; dt = b + 9*nMax;
+    n = 0;
+    for (int j=req->firstParticle; j <= req->lastParticle; ++j) {
+      if (particles[j].rung >= activeRung) set(n++, &particles[j], particles[j].soft);
+    }
+    for (int j = 0; j < simdCosmoWidth - 1; ++j)
+      set(n + j, &particles[0], 0.0);
+  }
+  /// Store the results into the active particles.
+  void store() const {
+    for (int k = 0; k < n; ++k) {
+      p[k]->treeAcceleration = Vector3D<cosmoType>(ax[k], ay[k], az[k]);
+      p[k]->potential = pot[k];
+      p[k]->dtGrav = dt[k];
     }
   }
-  return computed;
-}
-#else
-inline int partBucketForce(ExternalGravityParticle *part, 
-			   Tree::GenericTreeNode *req, 
-			   GravityParticle **activeParticles, 
-			   Vector3D<cosmoType> offset, int nActiveParts) {
-  Vector3D<SSEcosmoType> r;
-  SSEcosmoType rsq; 
-  SSEcosmoType twoh, a, b; 
+private:
+  void set(int k, GravityParticle *q, cosmoType s) {
+    p[k] = q;
+    x[k] = q->position.x; y[k] = q->position.y; z[k] = q->position.z;
+    soft[k] = s; mass[k] = q->mass;
+    ax[k] = q->treeAcceleration.x; ay[k] = q->treeAcceleration.y;
+    az[k] = q->treeAcceleration.z;
+    pot[k] = q->potential; dt[k] = q->dtGrav;
+  }
+};
 
-  for (int i=0; i<nActiveParts; i+=SSE_VECTOR_WIDTH) {
+//
+// Forces on the active particles t of a bucket, simdCosmoWidth at a time.
+//
+inline int partBucketForce(ExternalGravityParticle *part, GravTargets &t,
+			   Vector3D<cosmoType> offset) {
+  Vector3D<SimdCosmo> r;
+  SimdCosmo rsq; 
+  SimdCosmo twoh, a, b; 
+
+  for (int i=0; i<t.n; i+=simdCosmoWidth) {
 #ifdef CMK_VERSION_BLUEGENE
     if (++forProgress > 200) {
       forProgress = 0;
@@ -320,206 +277,214 @@ inline int partBucketForce(ExternalGravityParticle *part,
       CmiNetworkProgress();
     }
 #endif
-    Vector3D<SSEcosmoType> 
-      packedPos(SSELoad(SSEcosmoType, activeParticles, i, ->position.x),
-		SSELoad(SSEcosmoType, activeParticles, i, ->position.y),
-		SSELoad(SSEcosmoType, activeParticles, i, ->position.z)); 
-    SSELoad(SSEcosmoType packedSoft, activeParticles, i, ->soft); 
+    Vector3D<SimdCosmo> packedPos(simdLoadU(t.x + i), simdLoadU(t.y + i),
+                                  simdLoadU(t.z + i));
+    SimdCosmo packedSoft = simdLoadU(t.soft + i);
 
     r = -packedPos + offset + part->position; 
     rsq = r.lengthSquared();
     twoh = part->soft + packedSoft; 
-    SSEcosmoType select = rsq > COSMO_CONST(0.0); 
-    int compare = movemask(select); 
-    if(compare) {
+    auto nonzero = rsq > COSMO_CONST(0.0); 
+    if(any_of(nonzero)) {
       SPLINE(rsq, twoh, a, b);
-      if ((~compare) & cosmoMask) {
-	a = select & a; 
-	b = select & b; 
+      if (!all_of(nonzero)) {
+	a = select(nonzero, a, SimdCosmo(0));
+	b = select(nonzero, b, SimdCosmo(0));
       }
-      SSEcosmoType SSELoad(packedMass, activeParticles, i, ->mass);  
-      SSEcosmoType SSELoad(packedDtGrav, activeParticles, i, ->dtGrav);
-      Vector3D<SSEcosmoType> 
-	packedAcc(SSELoad(SSEcosmoType, 
-			  activeParticles, i, ->treeAcceleration.x),
-		  SSELoad(SSEcosmoType, 
-			  activeParticles, i, ->treeAcceleration.y),
-		  SSELoad(SSEcosmoType, 
-			  activeParticles, i, ->treeAcceleration.z)); 
-      SSEcosmoType SSELoad(packedPotential, activeParticles, i, ->potential); 
-      SSEcosmoType idt2 = (packedMass + part->mass) * b;       
-      idt2 = max(idt2, packedDtGrav); 
+      SimdCosmo packedMass = simdLoadU(t.mass + i);
+      SimdCosmo packedDtGrav = simdLoadU(t.dt + i);
+      Vector3D<SimdCosmo> packedAcc(simdLoadU(t.ax + i), simdLoadU(t.ay + i),
+                                    simdLoadU(t.az + i));
+      SimdCosmo packedPotential = simdLoadU(t.pot + i);
+      SimdCosmo idt2 = (packedMass + part->mass) * b;       
+      idt2 = vmax(idt2, packedDtGrav); 
       packedAcc += r * (b * part->mass);
       packedPotential -= part->mass * a; 
-      SSEStore(packedAcc.x, activeParticles, i, ->treeAcceleration.x);
-      SSEStore(packedAcc.y, activeParticles, i, ->treeAcceleration.y);
-      SSEStore(packedAcc.z, activeParticles, i, ->treeAcceleration.z);
-      SSEStore(packedPotential, activeParticles, i, ->potential);
-      SSEStore(idt2, activeParticles, i, ->dtGrav); 
+      simdStoreU(packedAcc.x, t.ax + i);
+      simdStoreU(packedAcc.y, t.ay + i);
+      simdStoreU(packedAcc.z, t.az + i);
+      simdStoreU(packedPotential, t.pot + i);
+      simdStoreU(idt2, t.dt + i);
     }
   }
-  return nActiveParts;
+  return t.n;
+}
+
+//
+// Forces of all the particles of an interaction list clist (entries with
+// particles, numParticles and offset) on the active particles t of a
+// bucket. Each vector of targets stays in registers over the whole list;
+// every target sums the particles in the list's order, as calls of
+// partBucketForce per particle do.
+//
+template <class ListVec>
+inline void partListForce(ListVec &clist, GravTargets &t) {
+  for (int i=0; i<t.n; i+=simdCosmoWidth) {
+    Vector3D<SimdCosmo> packedPos(simdLoadU(t.x + i), simdLoadU(t.y + i),
+                                  simdLoadU(t.z + i));
+    SimdCosmo packedSoft = simdLoadU(t.soft + i);
+    SimdCosmo packedMass = simdLoadU(t.mass + i);
+    SimdCosmo packedDtGrav = simdLoadU(t.dt + i);
+    Vector3D<SimdCosmo> packedAcc(simdLoadU(t.ax + i), simdLoadU(t.ay + i),
+                                  simdLoadU(t.az + i));
+    SimdCosmo packedPotential = simdLoadU(t.pot + i);
+    for (unsigned int k = 0; k < clist.length(); k++) {
+      const auto &cli = clist[k];
+      for (int j = 0; j < cli.numParticles; j++) {
+#ifdef CMK_VERSION_BLUEGENE
+        if (++forProgress > 200) {
+          forProgress = 0;
+#ifdef COSMO_EVENTS
+          traceUserEvents(networkProgressUE);
+#endif
+          CmiNetworkProgress();
+        }
+#endif
+        const auto *part = &cli.particles[j];
+        Vector3D<SimdCosmo> r = -packedPos + cli.offset + part->position;
+        SimdCosmo rsq = r.lengthSquared();
+        SimdCosmo twoh = part->soft + packedSoft;
+        auto nonzero = rsq > COSMO_CONST(0.0);
+        if(any_of(nonzero)) {
+          SimdCosmo a, b;
+          SPLINE(rsq, twoh, a, b);
+          if (!all_of(nonzero)) {
+            a = select(nonzero, a, SimdCosmo(0));
+            b = select(nonzero, b, SimdCosmo(0));
+          }
+          SimdCosmo idt2 = (packedMass + part->mass) * b;
+          packedDtGrav = vmax(idt2, packedDtGrav);
+          packedAcc += r * (b * part->mass);
+          packedPotential -= part->mass * a;
+        }
+      }
+    }
+    simdStoreU(packedAcc.x, t.ax + i);
+    simdStoreU(packedAcc.y, t.ay + i);
+    simdStoreU(packedAcc.z, t.az + i);
+    simdStoreU(packedPotential, t.pot + i);
+    simdStoreU(packedDtGrav, t.dt + i);
+  }
 }
 
 inline int partBucketForce(ExternalGravityParticle *part, 
 			   Tree::GenericTreeNode *req, 
 			   GravityParticle *particles, 
 			   Vector3D<cosmoType> offset, int activeRung) {
-  int nActiveParts = 0; 
-  GravityParticle dummyPart = particles[0];
-  dummyPart.soft = 0.0;
-
-  GravityParticle **activeParticles = 
-    (GravityParticle**)alloca((req->lastParticle - req->firstParticle 
-			       + 1 + FORCE_INPUT_LIST_PAD) 
-			      * sizeof(GravityParticle*));
-  for (int j=req->firstParticle; j <= req->lastParticle; ++j) {
-    if (particles[j].rung >= activeRung) 
-      activeParticles[nActiveParts++] = &particles[j];
-  }
-  
-  activeParticles[nActiveParts] = &dummyPart; 
-#if SSE_VECTOR_WIDTH == 4
-  activeParticles[nActiveParts+1] = &dummyPart; 
-  activeParticles[nActiveParts+2] = &dummyPart; 
-#endif
-
-  int ret = partBucketForce(part, req, activeParticles, offset, nActiveParts); 
+  GravTargets t;
+  t.load(particles, req, activeRung);
+  int ret = partBucketForce(part, t, offset);
+  t.store();
   return ret; 
 }
 
-#endif
-
-
-//
-// Calculated forces on active particles in a bucket due to the
-// multipole of a TreeNode.  Return number of multipoles evaluated.
-//
-#if  !CMK_SSE
-inline
-int nodeBucketForce(Tree::GenericTreeNode *node, 
-		    Tree::GenericTreeNode *req,  
-		    GravityParticle *particles, 
-		    Vector3D<cosmoType> offset,    
-		    int activeRung)
-
-{
-  int computed = 0;
-  Vector3D<cosmoType> r;
-  cosmoType rsq;
-  MultipoleMoments &m = node->moments;
-
-  Vector3D<cosmoType> cm(m.cm + offset);
 
 #ifdef HEXADECAPOLE
-  if(openSoftening(node, req, offset)) {
-    ExternalGravityParticle tmpPart;
-    tmpPart.mass = m.totalMass;
-    tmpPart.soft = m.soft;
-    tmpPart.position = m.cm;
-    return partBucketForce(&tmpPart, req, particles, offset, activeRung);
-  }
-#endif
-  for(int j = req->firstParticle; j <= req->lastParticle; ++j) {
-    if (particles[j].rung >= activeRung) {
-      particles[j].interMass += m.totalMass;
-#ifdef CMK_VERSION_BLUEGENE
-      if (++forProgress > 200) {
-        forProgress = 0;
-#ifdef COSMO_EVENTS
-        traceUserEvents(networkProgressUE);
-#endif
-        CmiNetworkProgress();
-      }
-#endif
-      computed++;
-      r = Vector3D<cosmoType>(particles[j].position) - cm;
-      rsq = r.lengthSquared();
-      cosmoType dir = COSMO_CONST(1.0)/sqrt(rsq);
-#ifdef HEXADECAPOLE
-      cosmoType magai;
-      momEvalFmomrcm(&m.mom, m.getRadius(), dir, r.x, r.y, r.z,
-		  &particles[j].potential,
-		  &particles[j].treeAcceleration.x,
-		  &particles[j].treeAcceleration.y,
-		  &particles[j].treeAcceleration.z, &magai);
-      cosmoType idt2 = (particles[j].mass + m.totalMass)*dir*dir*dir;
-#else
-      cosmoType twoh, a, b, c, d;
-      twoh = CONVERT_TO_COSMO_TYPE(m.soft + particles[j].soft);
-      SPLINEQ(dir, rsq, twoh, a, b, c, d);
-      cosmoType qirx = CONVERT_TO_COSMO_TYPE m.xx*r.x 
-	+ CONVERT_TO_COSMO_TYPE m.xy*r.y + CONVERT_TO_COSMO_TYPE m.xz*r.z;
-      cosmoType qiry = CONVERT_TO_COSMO_TYPE m.xy*r.x 
-	+ CONVERT_TO_COSMO_TYPE m.yy*r.y + CONVERT_TO_COSMO_TYPE m.yz*r.z;
-      cosmoType qirz = CONVERT_TO_COSMO_TYPE m.xz*r.x 
-	+ CONVERT_TO_COSMO_TYPE m.yz*r.y + CONVERT_TO_COSMO_TYPE m.zz*r.z;
-      cosmoType qir = COSMO_CONST(0.5)*(qirx*r.x + qiry*r.y + qirz*r.z);
-      cosmoType tr = COSMO_CONST(0.5)*(CONVERT_TO_COSMO_TYPE m.xx 
-				       + CONVERT_TO_COSMO_TYPE m.yy 
-				       + CONVERT_TO_COSMO_TYPE m.zz);
-      cosmoType qir3 = b*CONVERT_TO_COSMO_TYPE m.totalMass + d*qir - c*tr;
-      particles[j].potential -= CONVERT_TO_COSMO_TYPE m.totalMass * a 
-	+ c*qir - b*tr;
-      particles[j].treeAcceleration.x -= qir3*r.x - c*qirx;
-      particles[j].treeAcceleration.y -= qir3*r.y - c*qiry;
-      particles[j].treeAcceleration.z -= qir3*r.z - c*qirz;
-      cosmoType idt2 = (CONVERT_TO_COSMO_TYPE particles[j].mass 
-			+ CONVERT_TO_COSMO_TYPE m.totalMass)*b;
-#endif
-      if(idt2 > particles[j].dtGrav)
-        particles[j].dtGrav = idt2;
-    }
-  }
-  return computed;
-}
-
-#elif  CMK_SSE
-inline
-int nodeBucketForce(Tree::GenericTreeNode *node, 
-		    Tree::GenericTreeNode *req,  
-		    GravityParticle *particles, 
-		    Vector3D<cosmoType> offset,    
-		    int activeRung)
-
+//
+// Forces of a node whose softening overlaps the bucket: particles
+// within the softening (r < twoh from the node's centre of mass) get the
+// spline-softened quadrupole, with the raw second moments (traceless mom
+// scaled back by radius^2, plus trace/3 on the diagonal) and the softened
+// kernel derivatives of SPLINEQ; the others get the hexadecapole.
+//
+inline int nodeBucketForceSoftQuad(Tree::GenericTreeNode *node,
+                                   GravTargets &t,
+                                   Vector3D<cosmoType> offset)
 {
-  Vector3D<SSEcosmoType> r; 
-  SSEcosmoType rsq;
-  SSEcosmoType twoh;
-  SSEcosmoType a,b,c,d;
   MultipoleMoments m = node->moments;
   Vector3D<cosmoType> cm(m.cm + offset);
-  int nActiveParts = 0;
-  GravityParticle dummyPart = particles[0];
-  dummyPart.soft = 0.0;
+  const cosmoType u2 = m.getRadius()*m.getRadius();
+  const cosmoType t3 = m.trace/COSMO_CONST(3.0);
+  const cosmoType qxx = u2*m.mom.xx + t3;
+  const cosmoType qyy = u2*m.mom.yy + t3;
+  const cosmoType qzz = -u2*(m.mom.xx + m.mom.yy) + t3;
+  const cosmoType qxy = u2*m.mom.xy;
+  const cosmoType qxz = u2*m.mom.xz;
+  const cosmoType qyz = u2*m.mom.yz;
+  const cosmoType tr = COSMO_CONST(0.5)*m.trace;
 
-  GravityParticle **activeParticles = 
-    (GravityParticle**)alloca((req->lastParticle - req->firstParticle 
-			       + 1 + FORCE_INPUT_LIST_PAD) 
-			      * sizeof(GravityParticle*));
-  for (int j=req->firstParticle; j <= req->lastParticle; ++j) {
-    if (particles[j].rung >= activeRung) 
-      activeParticles[nActiveParts++] = &particles[j];
+  for (int i=0; i<t.n; i+=simdCosmoWidth) {
+    Vector3D<SimdCosmo> packedPos(simdLoadU(t.x + i), simdLoadU(t.y + i),
+                                  simdLoadU(t.z + i));
+    SimdCosmo packedSoft = simdLoadU(t.soft + i);
+    Vector3D<SimdCosmo> r = packedPos - cm;
+    SimdCosmo rsq = r.lengthSquared();
+    SimdCosmo dir = COSMO_CONST(1.0)/sqrt(rsq);
+    SimdCosmo twoh = m.soft + packedSoft;
+    Vector3D<SimdCosmo> packedAcc(simdLoadU(t.ax + i), simdLoadU(t.ay + i),
+                                  simdLoadU(t.az + i));
+    SimdCosmo packedPotential = simdLoadU(t.pot + i);
+    SimdCosmo packedMass = simdLoadU(t.mass + i);
+    SimdCosmo packedDtGrav = simdLoadU(t.dt + i);
+    Vector3D<SimdCosmo> accQ = packedAcc, accH = packedAcc;
+    SimdCosmo potQ = packedPotential, potH = packedPotential;
+    SimdCosmo idtQ = 0, idtH = 0;
+    auto inside = rsq < twoh*twoh;
+    if(any_of(inside)) {
+      SimdCosmo a, b, c, d;
+      SPLINEQ(dir, rsq, twoh, a, b, c, d);
+      SimdCosmo qirx = qxx*r.x + qxy*r.y + qxz*r.z;
+      SimdCosmo qiry = qxy*r.x + qyy*r.y + qyz*r.z;
+      SimdCosmo qirz = qxz*r.x + qyz*r.y + qzz*r.z;
+      SimdCosmo qir = COSMO_CONST(0.5)*(qirx*r.x + qiry*r.y + qirz*r.z);
+      SimdCosmo qir3 = b*m.totalMass + d*qir - c*tr;
+      potQ -= m.totalMass*a + c*qir - b*tr;
+      accQ.x -= qir3*r.x - c*qirx;
+      accQ.y -= qir3*r.y - c*qiry;
+      accQ.z -= qir3*r.z - c*qirz;
+      idtQ = (packedMass + m.totalMass)*b;
+    }
+    if(!all_of(inside)) {
+      SimdCosmo magai;
+      momEvalFmomrcm<SimdCosmo>(&m.mom, m.getRadius(), dir, r.x, r.y, r.z,
+                                &potH, &accH.x, &accH.y, &accH.z, &magai);
+      idtH = (packedMass + m.totalMass)*dir*dir*dir;
+    }
+    packedAcc.x = select(inside, accQ.x, accH.x);
+    packedAcc.y = select(inside, accQ.y, accH.y);
+    packedAcc.z = select(inside, accQ.z, accH.z);
+    packedPotential = select(inside, potQ, potH);
+    SimdCosmo idt2 = vmax(select(inside, idtQ, idtH), packedDtGrav);
+    simdStoreU(packedAcc.x, t.ax + i);
+    simdStoreU(packedAcc.y, t.ay + i);
+    simdStoreU(packedAcc.z, t.az + i);
+    simdStoreU(packedPotential, t.pot + i);
+    simdStoreU(idt2, t.dt + i);
   }
-
-  activeParticles[nActiveParts] = &dummyPart; 
-#if SSE_VECTOR_WIDTH == 4 
-  activeParticles[nActiveParts+1] = &dummyPart; 
-  activeParticles[nActiveParts+2] = &dummyPart; 
+  return t.n;
+}
 #endif
+
+//
+// Calculated forces on the active particles t of bucket req due to the
+// multipole of a TreeNode.  Return number of multipoles evaluated.
+//
+inline
+int nodeBucketForce(Tree::GenericTreeNode *node, 
+		    Tree::GenericTreeNode *req,  
+		    GravTargets &t,
+		    Vector3D<cosmoType> offset)
+{
+  Vector3D<SimdCosmo> r; 
+  SimdCosmo rsq;
+  SimdCosmo twoh;
+  SimdCosmo a,b,c,d;
+  MultipoleMoments m = node->moments;
+  Vector3D<cosmoType> cm(m.cm + offset);
 
 #ifdef HEXADECAPOLE
   if(openSoftening(node, req, offset)) {
+    if(dSoftQuadFrac > 0.0)
+      return nodeBucketForceSoftQuad(node, t, offset);
     ExternalGravityParticle tmpPart;
     tmpPart.mass = m.totalMass;
     tmpPart.soft = m.soft;
     tmpPart.position = m.cm;
-    int ret = partBucketForce(&tmpPart, req, activeParticles, 
-			   offset, nActiveParts);
+    int ret = partBucketForce(&tmpPart, t, offset);
     return ret; 
     }
 #endif
-  for (int i=0; i<nActiveParts; i+=SSE_VECTOR_WIDTH) {
+  for (int i=0; i<t.n; i+=simdCosmoWidth) {
 #ifdef CMK_VERSION_BLUEGENE
     if (++forProgress > 200) {
       forProgress = 0;
@@ -529,63 +494,69 @@ int nodeBucketForce(Tree::GenericTreeNode *node,
       CmiNetworkProgress();
     }
 #endif
-    Vector3D<SSEcosmoType> 
-      packedPos(SSELoad(SSEcosmoType, activeParticles, i, ->position.x),
-		SSELoad(SSEcosmoType, activeParticles, i, ->position.y),
-		SSELoad(SSEcosmoType, activeParticles, i, ->position.z)); 
+    Vector3D<SimdCosmo> packedPos(simdLoadU(t.x + i), simdLoadU(t.y + i),
+                                  simdLoadU(t.z + i));
     r = packedPos - cm; 
     rsq = r.lengthSquared();
-    SSEcosmoType dir = COSMO_CONST(1.0)/sqrt(rsq);
-    Vector3D<SSEcosmoType> 
-      packedAcc(SSELoad(SSEcosmoType, 
-			activeParticles, i, ->treeAcceleration.x),
-		SSELoad(SSEcosmoType, 
-			activeParticles, i, ->treeAcceleration.y),
-		SSELoad(SSEcosmoType, 
-			activeParticles, i, ->treeAcceleration.z)); 
-    SSEcosmoType SSELoad(packedPotential, activeParticles, i, ->potential); 
-    SSEcosmoType SSELoad(packedMass, activeParticles, i, ->mass);  
-    SSEcosmoType SSELoad(packedDtGrav, activeParticles, i, ->dtGrav);
+    SimdCosmo dir = COSMO_CONST(1.0)/sqrt(rsq);
+    Vector3D<SimdCosmo> packedAcc(simdLoadU(t.ax + i), simdLoadU(t.ay + i),
+                                  simdLoadU(t.az + i));
+    SimdCosmo packedPotential = simdLoadU(t.pot + i);
+    SimdCosmo packedMass = simdLoadU(t.mass + i);
+    SimdCosmo packedDtGrav = simdLoadU(t.dt + i);
 #ifdef HEXADECAPOLE
-    SSEcosmoType magai;
-    momEvalFmomrcm(&m.mom, m.getRadius(), dir, r.x, r.y, r.z,
-		   &packedPotential,
-		   &packedAcc.x,
-		   &packedAcc.y,
-		   &packedAcc.z, &magai);
-    SSEcosmoType idt2 = (packedMass + m.totalMass)*dir*dir*dir;
+    SimdCosmo magai;
+    momEvalFmomrcm<SimdCosmo>(&m.mom, m.getRadius(), dir, r.x, r.y, r.z,
+			      &packedPotential,
+			      &packedAcc.x,
+			      &packedAcc.y,
+			      &packedAcc.z, &magai);
+    SimdCosmo idt2 = (packedMass + m.totalMass)*dir*dir*dir;
 #else
-    SSELoad(SSEcosmoType packedSoft, activeParticles, i, ->soft); 
+    SimdCosmo packedSoft = simdLoadU(t.soft + i);
     twoh = CONVERT_TO_COSMO_TYPE m.soft + packedSoft;
     SPLINEQ(dir, rsq, twoh, a, b, c, d);
-    SSEcosmoType qirx = CONVERT_TO_COSMO_TYPE m.xx*r.x 
+    SimdCosmo qirx = CONVERT_TO_COSMO_TYPE m.xx*r.x 
       + CONVERT_TO_COSMO_TYPE m.xy*r.y + CONVERT_TO_COSMO_TYPE m.xz*r.z;
-    SSEcosmoType qiry = CONVERT_TO_COSMO_TYPE m.xy*r.x 
+    SimdCosmo qiry = CONVERT_TO_COSMO_TYPE m.xy*r.x 
       + CONVERT_TO_COSMO_TYPE m.yy*r.y + CONVERT_TO_COSMO_TYPE m.yz*r.z;
-    SSEcosmoType qirz = CONVERT_TO_COSMO_TYPE m.xz*r.x 
+    SimdCosmo qirz = CONVERT_TO_COSMO_TYPE m.xz*r.x 
       + CONVERT_TO_COSMO_TYPE m.yz*r.y + CONVERT_TO_COSMO_TYPE m.zz*r.z;
-    SSEcosmoType qir = COSMO_CONST(0.5)*(qirx*r.x + qiry*r.y + qirz*r.z);
-    SSEcosmoType tr = COSMO_CONST(0.5)*(CONVERT_TO_COSMO_TYPE m.xx 
-					+ CONVERT_TO_COSMO_TYPE m.yy 
-					+ CONVERT_TO_COSMO_TYPE m.zz);
-    SSEcosmoType qir3 = b*CONVERT_TO_COSMO_TYPE m.totalMass + d*qir - c*tr;
+    SimdCosmo qir = COSMO_CONST(0.5)*(qirx*r.x + qiry*r.y + qirz*r.z);
+    SimdCosmo tr = COSMO_CONST(0.5)*(CONVERT_TO_COSMO_TYPE m.xx 
+				     + CONVERT_TO_COSMO_TYPE m.yy 
+				     + CONVERT_TO_COSMO_TYPE m.zz);
+    SimdCosmo qir3 = b*CONVERT_TO_COSMO_TYPE m.totalMass + d*qir - c*tr;
     packedPotential -= CONVERT_TO_COSMO_TYPE m.totalMass *a 
       + c * qir - b * tr;      
     packedAcc.x -= qir3*r.x - c*qirx;
     packedAcc.y -= qir3*r.y - c*qiry;
     packedAcc.z -= qir3*r.z - c*qirz;
-    SSEcosmoType idt2 = (packedMass + CONVERT_TO_COSMO_TYPE m.totalMass)*b;
+    SimdCosmo idt2 = (packedMass + CONVERT_TO_COSMO_TYPE m.totalMass)*b;
 #endif
-    SSEStore(packedAcc.x, activeParticles, i, ->treeAcceleration.x);
-    SSEStore(packedAcc.y, activeParticles, i, ->treeAcceleration.y);
-    SSEStore(packedAcc.z, activeParticles, i, ->treeAcceleration.z);
-    SSEStore(packedPotential, activeParticles, i, ->potential);
-    idt2 = max(idt2, packedDtGrav);   
-    SSEStore(idt2, activeParticles, i, ->dtGrav); 
+    simdStoreU(packedAcc.x, t.ax + i);
+    simdStoreU(packedAcc.y, t.ay + i);
+    simdStoreU(packedAcc.z, t.az + i);
+    simdStoreU(packedPotential, t.pot + i);
+    idt2 = vmax(idt2, packedDtGrav);   
+    simdStoreU(idt2, t.dt + i); 
   }
-  return nActiveParts;
+  return t.n;
 }
-#endif
+
+inline
+int nodeBucketForce(Tree::GenericTreeNode *node, 
+		    Tree::GenericTreeNode *req,  
+		    GravityParticle *particles, 
+		    Vector3D<cosmoType> offset,    
+		    int activeRung)
+{
+  GravTargets t;
+  t.load(particles, req, activeRung);
+  int ret = nodeBucketForce(node, req, t, offset);
+  t.store();
+  return ret;
+}
 
 /// @brief Gravity opening criterion for a bucket walk.
 /// @param node Source node to be tested
@@ -622,6 +593,9 @@ openCriterionBucket(Tree::GenericTreeNode *node,
       if(!openSoftening(node, bucketNode, offset)) {
 	  return false; // passed both tests: will be a Hex interaction
       }
+      else if(softQuadAccept(node, bucketNode)) {
+	  return false; // small against the softening: softened quadrupole
+      }
       else {        // Open as monopole?
         radius = TreeStuff::opening_geometry_factor*node->moments.getRadius()/thetaMono;
       Sphere<cosmoType> sM(node->moments.cm + offset, radius);
@@ -638,6 +612,8 @@ openCriterionBucket(Tree::GenericTreeNode *node,
 /// @param node Source node to be tested
 /// @param myNode Target node
 /// @param offset Offset for periodic replica
+/// @param bBucketWise the other walk over these sources (the GPU local walk)
+///    decides per bucket, so a decision here must hold for every bucket below
 /// @return -1 if there is an intersection
 ///    0 if no intersection
 ///    +1 if completely contained
@@ -651,7 +627,8 @@ openCriterionBucket(Tree::GenericTreeNode *node,
 
 inline int openCriterionNode(Tree::GenericTreeNode *node,
                     Tree::GenericTreeNode *myNode,
-                    Vector3D<cosmoType> offset
+                    Vector3D<cosmoType> offset,
+                    bool bBucketWise = false
                     ) {
 
 #if COSMO_STATS > 0
@@ -669,21 +646,28 @@ inline int openCriterionNode(Tree::GenericTreeNode *node,
       radius = node->moments.getRadius();
 
   Sphere<cosmoType> s(node->moments.cm + offset, radius);
+  // Only the active particles of myNode take forces: with -actbox the
+  // tests use their box, so each of them still passes the same criterion.
+  const OrientedBox<cosmoType> &myBox = gravActiveBox ? myNode->activeBox
+                                                      : myNode->boundingBox;
 
   if(myNode->getType()==Tree::Bucket || myNode->getType()==Tree::CachedBucket || myNode->getType()==Tree::NonLocalBucket){
-    if(Space::intersect(myNode->boundingBox, s))
+    if(Space::intersect(myBox, s))
         return 1;
     else
 #ifdef HEXADECAPOLE
         {
         // Well separated, now check softening
-        if(!openSoftening(node, myNode, offset)) {
+        if(!openSoftening(node, myNode, myBox, offset)) {
             return 0;   // passed both tests: will be a Hex interaction
+            }
+        else if(softQuadAccept(node, myNode)) {
+            return 0;   // small against the softening: softened quadrupole
             }
         else {      // Open as monopole?
           radius = TreeStuff::opening_geometry_factor*node->moments.getRadius()/thetaMono;
             Sphere<cosmoType> sM(node->moments.cm + offset, radius);
-            if(Space::intersect(myNode->boundingBox, sM))
+            if(Space::intersect(myBox, sM))
                 return 1;
             else
                 return 0;
@@ -694,8 +678,8 @@ inline int openCriterionNode(Tree::GenericTreeNode *node,
 #endif
     }
     else{
-        if(Space::intersect(myNode->boundingBox, s)){
-            if(Space::contained(myNode->boundingBox,s))
+        if(Space::intersect(myBox, s)){
+            if(Space::contained(myBox,s))
                 return 1;
             else
                 return -1;
@@ -703,14 +687,34 @@ inline int openCriterionNode(Tree::GenericTreeNode *node,
         else
 #ifdef HEXADECAPOLE
             {
+            if(bBucketWise) {
+                // The softening test below uses this node's centre (for a
+                // Boundary node, the centre of other pieces' particles too)
+                // and opens the source for all buckets, although a bucket
+                // may be far from it.  Decide here only when no bucket below
+                // can be within softening reach of the source; otherwise
+                // the buckets decide.
+                cosmoType reach = 2.0*myNode->moments.softMax;
+                Vector3D<cosmoType> d(reach, reach, reach);
+                OrientedBox<cosmoType> softBox(myNode->boundingBox.lesser_corner - d,
+                                               myNode->boundingBox.greater_corner + d);
+                Sphere<cosmoType> sS(node->moments.cm + offset,
+                                     2.0*node->moments.soft);
+                if(!Space::intersect(softBox, sS))
+                    return 0;   // a Hex interaction for every bucket
+                return -1;
+                }
             // Well separated, now check softening
-            if(!openSoftening(node, myNode, offset)) {
+            if(!openSoftening(node, myNode, myBox, offset)) {
                 return 0;   // passed both tests: will be a Hex interaction
+                }
+            else if(softQuadAccept(node, myNode)) {
+                return 0;   // small against the softening: softened quadrupole
                 }
             else {      // Open as monopole?
                 radius = TreeStuff::opening_geometry_factor*node->moments.getRadius()/thetaMono;
                 Sphere<cosmoType> sM(node->moments.cm + offset, radius);
-                if(Space::intersect(myNode->boundingBox, sM))
+                if(Space::intersect(myBox, sM))
                     return 1;
                 else
                     return 0;

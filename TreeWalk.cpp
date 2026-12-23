@@ -115,6 +115,8 @@ void TopDownTreeWalk::dft(GenericTreeNode *node, State *state, int chunk, int re
           CkPrintf("%s%ld SM\n", s.c_str(), node->getChildKey(i));
         }
 #endif
+        if(comp->deferMissingChild(node, i, chunk, reqID))
+          continue;  // walk shared with another PE: the owner fetches it
         child = ownerTP->requestNode(node->remoteIndex, globalKey, chunk,
                                      reqID, awi, comp->getComputeEntity(), node, i);
         if(child == NULL){     // missed in cache, skip node for now
@@ -180,6 +182,8 @@ void TopDownTreeWalk::bft(GenericTreeNode *node, State *state, int chunk, int re
         // check whether child is NULL and get from cache if necessary/possible
         if(child == NULL){
           // needed to descend, but couldn't because node wasn't available
+          if(comp->deferMissingChild(node, i, chunk, reqID))
+            continue;  // walk shared with another PE: the owner fetches it
           child = ownerTP->requestNode(node->remoteIndex, globalKey, chunk,
                                        reqID, awi, comp->getComputeEntity(), node, i);
           if(child == NULL){     // missed in cache, skip node for now
@@ -247,6 +251,8 @@ void BottomUpTreeWalk::walk(GenericTreeNode *startNode, State *state,
 		if(child == NULL){
 		    // needed to descend, but couldn't because node
 		    // wasn't available
+                    if(comp->deferMissingChild(node, i, chunk, reqID))
+                      continue;  // walk shared with another PE: the owner fetches it
                     child = ownerTP->requestNode(node->remoteIndex,
                                                  currentGlobalKey, chunk,
                                                  reqID, awi, comp->getComputeEntity(), node, i);
@@ -504,9 +510,8 @@ void LocalTargetWalk::resumeWalk(GenericTreeNode *node, State *state_, int chunk
 			targetBucket = eL;
 		}
 		else{
-			if(targetBucket != 0){
-				prevBucket = targetBucket;
-			}
+			// prevBucket stays the last active bucket: the lists of
+			// the nodes above an inactive one were not made here.
 			while(targetBucket < endBucket && ownerTP->getBucket(targetBucket)->rungs < activeRung){
 				targetBucket++;
 			}

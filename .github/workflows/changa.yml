@@ -7,15 +7,13 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v2
+    - uses: actions/checkout@v7
     - name: build-charm++
+      # the last classic Charm++ (9 builds only reconverse targets, without charmrun)
       run: |
-        export CHARM_VERSION=8.1.0
-        git clone https://github.com/charmplusplus/charm.git
+        git clone --depth 1 --branch v8.1.0 https://github.com/charmplusplus/charm.git
         cd charm
-        git checkout v$CHARM_VERSION
         ./build ChaNGa netlrts-linux-x86_64 --with-production --enable-error-checking -j4
-        cd ..
     - name: build-changa
       run: |
         git clone https://github.com/N-bodyshop/utility
@@ -25,5 +23,5 @@ jobs:
         make -j4
     - name: test-changa
       run: |
-        cd teststep
+        cd tests/teststep
         make test

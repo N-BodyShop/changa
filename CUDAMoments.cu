@@ -198,7 +198,8 @@ CUDA_openCriterionNode(CUDATreeNode &node,
                     CUDABucketNode &myNode,
                     int localIndex,
                     cudatype theta,
-                    cudatype thetaMono) {
+                    cudatype thetaMono,
+                    cudatype softQuadFrac) {
   const int nMinParticleNode = 6;
   const double openingGeometryFactor = 2.0 / sqrt(3.0);
   
@@ -224,6 +225,14 @@ CUDA_openCriterionNode(CUDATreeNode &node,
     // Well separated, now check softening
     if(!CUDA_openSoftening(node, myNode)) {
       return 0;   // passed both tests: will be a Hex interaction
+    } else if(softQuadFrac > 0 && node.softMinQ > 0
+              && node.radius <= softQuadFrac*fmin(node.softMinQ,
+                                                  fabs(myNode.softMinQ))) {
+      // small against the softening: softened quadrupole, as the CPU's
+      // softQuadAccept().  The walks must agree on the boundary nodes: one
+      // the remote walk leaves unopened and this walk opens loses its
+      // non-local part.
+      return 0;
     } else {      // Open as monopole?
       radius = openingGeometryFactor * node.radius / thetaMono;
       CudaSphere sM;

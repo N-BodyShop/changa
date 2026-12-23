@@ -1,0 +1,23 @@
+# Regression tests of both CI pipelines, read by ci/regression.sh (tab-separated).
+#   id      job name
+#   args    runtest.sh arguments: [-a..-k flags] <test> <nsmooth> <nres> <distrib>
+#   extra   runtest.sh [extra]: ChaNGa's own options, "-n N" = stop after N steps ("-" = none)
+#   analysis options for the analysis only; zeldovich is compared at the end (a = 1), after its
+#           shock: the default a = 0.3 is before it and hardly sees the viscosity
+#   exact   "<figure> <options>": one more figure for the report, not compared. zeldovich:
+#           the profile at a = 0.3, where the exact solution still holds
+#   regtol  limit on the worst rms residual against ci/references (analysis --reg-tol), in the
+#           units of the compared quantities, so each test has its own. Measured 2026-12-22:
+#           another PE count or SIMD width moves the residuals by 1e-14 to 7e-7, always over
+#           100 times below the limit; no artificial viscosity or a gamma 5% low moves them by
+#           at least 5 times the limit.
+id	args	extra	analysis	exact	regtol
+sedov	sedov 64 32 2	-	-	-	1e-3
+orzag	orzag 64 32 2	-	-	-	1e-3
+sod	-a 1 shocktube 64 32 2	-	-	-	1e-3
+evrard	evrard 64 32 2	-	-	-	1e-2
+kh	kh 64 32 2	-	-	-	1e-4
+mhdrotor	mhdrotor 64 32 2	-	-	-	1e-4
+mhdloop	mhdloop 64 32 2	-	-	-	1e-4
+zeldovich	zeldovich 64 32 2	-	--time 1	profile --time 0.3	1e-3
+cosmowave	-a 3 cosmowave 64 32 2	-	-	-	1e-4

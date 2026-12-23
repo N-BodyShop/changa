@@ -70,6 +70,7 @@ STIFF *StiffInit( double eps, int nv, void *Data,
   s->rtau = malloc(nv*sizeof(*(s->rtau)));
   s->ys = malloc(nv*sizeof(*(s->ys)));
   s->qs = malloc(nv*sizeof(*(s->qs)));
+  s->ds = malloc(nv*sizeof(*(s->ds)));
   s->rtaus = malloc(nv*sizeof(*(s->rtaus)));
   s->scrarray = malloc(nv*sizeof(*(s->scrarray)));
 
@@ -102,15 +103,18 @@ void StiffFinalize( STIFF *s )
     free(s->rtau);
     free(s->ys);
     free(s->qs);
+    free(s->ds);
     free(s->rtaus);
     free(s->scrarray);
     free(s);
 }
 
-void StiffStep(STIFF *s,
+static void StiffAdvance(STIFF *s,
 	       double y[],	/* dependent variables */
 	       double tstart, 	/* start time */
-	       double dtg) 	/* time step */
+	       double dtg,     /* time step */
+               double (*event)(const double [], void *),
+               double eventTolerance, STIFF_RESULT *result)
 {
 /*
 C
@@ -224,6 +228,14 @@ cd
     double rteps;		/* estimate of sqrt(eps) */
     double dto;			/* old timestep; to rescale rtaus */
     double temp;                
+    int tracking = result != NULL;
+    int armed = 0;
+    double margin = 0.0;
+    if (tracking) {
+        result->elapsed=0.0; result->stopped=0;
+        result->nAccepted=result->nRejected=result->nEval=0;
+        if (dtg <= 0.0) return;
+    }
     
     tn = 0.0;
     for(i = 0; i < n; i++) {
@@ -235,6 +247,11 @@ cd
     
     s->derivs(tn + tstart, y, q, d, s->Data);
     gcount++;
+    if (tracking) result->nEval++;
+    if (tracking && event) {
+        margin=event(y,s->Data);
+        armed=margin > eventTolerance;
+    }
     
     /*
     C
@@ -261,6 +278,9 @@ cd
 	}
     dt = min(sqreps/scrtch,dtg);
     while(1) {
+	if (tracking && event && armed && margin <= eventTolerance) {
+            result->elapsed=tn; result->stopped=1; return;
+        }
 	/*
 	  c the starting values are stored.
 	*/
@@ -269,6 +289,7 @@ cd
 	    rtau[i] = dt*d[i]/y[i];
 	    ys[i] = y[i];
 	    qs[i] = q[i];
+            if (tracking) s->ds[i] = d[i];
 	    rtaus[i] = rtau[i];
 	    }
 
@@ -313,8 +334,40 @@ cd
 		C ym2(i) = ym1(i)
 		C ym1(i) = y(i)
 		*/
-		y[i] = max(ys[i] + dt*scrarray[i], ymin[i]);
+		y[i] = ys[i] + dt*scrarray[i];
+		/* Only the energy (y[0]) may fall below its minimum, which
+		   stops the integration below.  The abundances stay clamped:
+		   the corrector divides by them (dt*d[i]/y[i]), and a zero
+		   abundance gives 0/0. */
+		if(tracking || i > 0) y[i] = max(y[i], ymin[i]);
 		}
+	    // Stop the integrator if we ran off the bottom of the cooling table
+	    if (!tracking && y[0] < ymin[0]) return;
+            if (tracking && event) {
+                double trial=event(y,s->Data);
+                if (trial < -eventTolerance) {
+                    double factor=margin > 0.0 ?
+                        min(0.8,max(0.05,0.9*margin/(margin-trial))) : 0.5;
+                    /* Unarmed, the step started within eventTolerance of
+                     * the event and runs through it: the event is reached.
+                     * Shrinking dt would only creep along the tolerance band
+                     * (gas held at the cooling floor hung a run this way),
+                     * and this path skips the dtmin check, so stop at the
+                     * last accepted state; likewise once dt hits dtmin. */
+                    if (!armed || dt*factor <= dtmin + 1.0e-16*ts) {
+                        for(i=0;i<n;i++) y[i]=ys[i];
+                        result->elapsed=ts; result->stopped=1; return;
+                    }
+                    dt *= factor;
+                    result->nRejected++;
+                    tn=ts;
+                    for(i=0;i<n;i++) {
+                        q[i]=qs[i]; d[i]=s->ds[i]; y[i]=ys[i];
+                        rtau[i]=rtaus[i]=dt*d[i]/y[i];
+                    }
+                    goto restart;
+                }
+            }
 	    /*	    if(iter == 1) {  Removed from original algorithm
 		    so that previous, rather than first, corrector is
 		    compared to.  Results in faster integration. */
@@ -332,6 +385,7 @@ cd
 	    */
 	    s->derivs(tn + tstart, y, q, d, s->Data);
 	    gcount++;
+            if (tracking) result->nEval++;
 	    eps = 1.0e-10;
 	    for(i = 0; i < n; i++) {
 		rtaub = .5*(rtaus[i]+dt*d[i]/y[i]);
@@ -378,6 +432,26 @@ cd
 		}
 	    }
 	eps = eps*epscl;
+        if (tracking && event) {
+            double trial=event(y,s->Data);
+            if (trial < -eventTolerance) {
+                double factor=margin > 0.0 ?
+                    min(0.8,max(0.05,0.9*margin/(margin-trial))) : 0.5;
+                /* As in the predictor: unarmed, the event is reached */
+                if (!armed || dt*factor <= dtmin + 1.0e-16*ts) {
+                    for(i=0;i<n;i++) y[i]=ys[i];
+                    result->elapsed=ts; result->stopped=1; return;
+                }
+                dt *= factor;
+                result->nRejected++;
+                tn=ts;
+                for(i=0;i<n;i++) {
+                    q[i]=qs[i]; d[i]=s->ds[i]; y[i]=ys[i];
+                    rtau[i]=rtaus[i]=dt*d[i]/y[i];
+                }
+                goto restart;
+            }
+        }
 	/* 
 	   print out dianostics if stepsize becomes too small.
 	*/
@@ -401,12 +475,24 @@ cd
 	C endif
 	*/
 	if(eps <= epsmax) {
+            if (tracking) {
+                result->nAccepted++;
+                result->elapsed=tn;
+                if (event) {
+                    margin=event(y,s->Data);
+                    if (armed && margin <= eventTolerance) {
+                        result->stopped=1; return;
+                    }
+                    if (margin > eventTolerance) armed=1;
+                }
+                if (tn >= dtg) return;
+            }
 	    /*
 	      & .and.stab.le.1.
 	    c
 	    c Valid step. Return if dtg has been reached.
 	    */
-	    if(dtg <= tn*tfd) return;
+	    if(!tracking && dtg <= tn*tfd) return;
 	    }
 	else {
 	    /*
@@ -423,12 +509,13 @@ cd
 	rteps = 0.5*(rteps + eps/rteps);
 
 	dto = dt;
-	dt = min(dt*(1.0/rteps+.005), tfd*(dtg - tn));
+	dt = min(dt*(1.0/rteps+.005), (tracking ? 1.0 : tfd)*(dtg - tn));
 	/* & ,dto/(stab+.001) */
 	/*
 	  begin new step if previous step converged.
 	*/
 	if(eps > epsmax) {
+            if (tracking) result->nRejected++;
 	    /*    & .or. stab. gt. 1 */
 	    rcount++;
 	    /*
@@ -438,7 +525,11 @@ cd
 	    */
 	    dto = dt/dto;
 	    for(i = 0; i < n; i++) {
-		rtaus[i] = rtaus[i]*dto;
+                if (tracking) {
+                    q[i]=qs[i]; d[i]=s->ds[i]; y[i]=ys[i];
+                    rtau[i]=rtaus[i]=dt*d[i]/y[i];
+                }
+                else rtaus[i] = rtaus[i]*dto;
 		}
 	    /*
 	     * Unsuccessful steps return to line 101 so that the initial
@@ -452,8 +543,22 @@ cd
 	*/
 	s->derivs(tn + tstart, y, q, d, s->Data);
 	gcount++;
+        if (tracking) result->nEval++;
 	}
     }
+
+void StiffStep(STIFF *s,double y[],double tstart,double dt)
+{
+    StiffAdvance(s,y,tstart,dt,NULL,0.0,NULL);
+}
+
+void StiffStepUntil(STIFF *s,double y[],double tstart,double dt,
+                    double (*event)(const double [],void *),
+                    double eventTolerance,STIFF_RESULT *result)
+{
+    assert(result != NULL);
+    StiffAdvance(s,y,tstart,dt,event,eventTolerance,result);
+}
 
 #ifdef TESTCHEMEQ
 /*
@@ -887,4 +992,3 @@ double RootFind(double (*func)(void *Data, double), void *Data, double x1,
 #endif /* STIFFTEST */
 
 #endif
-

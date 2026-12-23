@@ -20,13 +20,19 @@ mainmodule ParallelGravity {
   readonly CProxy_LvArray lvProxy;
   readonly CProxy_LvArray smoothProxy;
   readonly CProxy_LvArray gravityProxy;
+  readonly CProxy_CoolingMgr coolMgrProxy;
+#ifdef PUSH_GRAVITY
+  readonly CProxy_PushGravityMgr pushGravityMgrProxy;
+#endif
   readonly CProxy_TreePiece streamingProxy;
   readonly CProxy_NodeCache cacheNode;
   readonly CProxy_CkCacheManager<KeyType> cacheGravPart;
   readonly CProxy_CkCacheManager<KeyType> cacheSmoothPart;
   readonly CProxy_DataManager dMProxy;
   readonly CProxy_PETreeMerger peTreeMergerProxy;
+  readonly int bNodeShuffle;
   readonly CProxy_DumpFrameData dfDataProxy;
+  readonly CProxy_TreePieceReplica tpReplicaProxy;
   readonly CProxy_IntraNodeLBManager nodeLBMgrProxy;
 
 #ifdef CUDA
@@ -42,14 +48,35 @@ mainmodule ParallelGravity {
   readonly int _nocache;
   readonly int _cacheLineDepth;
   readonly unsigned int _yieldPeriod;
+  readonly int bLBInactiveLoad;
+  readonly double dLBMoveCost;
+  readonly double dLBActiveCap;
+  readonly int bWorkDD;
+  readonly double dWorkDDCap;
+  readonly int nWorkDDFloor;
+  readonly double dWorkDDReserve;
+  readonly int gravActiveBox;
+  readonly int _nTPReplicas;
   readonly DomainsDec domainDecomposition;
   readonly double dExtraStore;
   readonly double dMaxBalance;
   readonly double dGlassDamper;
+#ifdef SUPERBUBBLE
+  readonly int bThermalCondLinear;
+#endif
+  readonly double dSoftQuadFrac;
+#ifdef ISOR
+  readonly double dDiskHr;
+  readonly double dDiskq;
+#endif
   readonly int bUseCkLoopPar;
+#ifdef CUDACOOL
+  readonly int nGpuGasMinParts;
+#endif
   readonly int peanoKey;
   readonly GenericTrees useTree;
   readonly int _prefetch;
+  readonly int _gravPartShare;
   readonly int _randChunks;
   readonly int _numChunks;
   readonly CkArrayID treePieceID;
@@ -79,10 +106,6 @@ mainmodule ParallelGravity {
   readonly int tbFlushRequestsUE;
   readonly int prefetchDoneUE;
 
-#ifdef PUSH_GRAVITY
-  readonly CkGroupID ckMulticastGrpId;
-#endif
-
   readonly CProxy_ProjectionsControl prjgrp;
 
   // number of bins to use for the first
@@ -103,6 +126,7 @@ mainmodule ParallelGravity {
   message fillGPUMsg{
     int partIndex;
     int nParts;
+    int activeIndex;
   };
 #endif
 
@@ -119,17 +143,19 @@ mainmodule ParallelGravity {
     extraStarData pStar[];
   };
 
-#ifdef PUSH_GRAVITY
-  message BucketMsg {
-    GenericTreeNode buckets[];
-    ExternalGravityParticle particles[];
+  message TreeReplicaMsg {
+    char data[];
   };
-#endif
 
   PUPable DensitySmoothParams;
+  PUPable ShortNbrSmoothParams;
+  PUPable FlagSmoothParams;
   PUPable DenDvDxSmoothParams;
   PUPable DenDvDxNeighborSmParams;
   PUPable MarkSmoothParams;
+#ifdef DTADJUST
+  PUPable DtLimitSmoothParams;
+#endif
   PUPable PressureSmoothParams;
   PUPable DistDeletedGasSmoothParams;
   PUPable AGORApreCheckSmoothParams;
@@ -148,7 +174,8 @@ mainmodule ParallelGravity {
   PUPable MillerScalo;
   PUPable Kroupa93;
   PUPable Kroupa01;
-
+  PUPable PreForceGradientsParams;
+  PUPable DivBCleanSmoothParams;
 #ifdef SUPERBUBBLE
   PUPable PromoteToHotGasSmoothParams;
   PUPable ShareWithHotGasSmoothParams;
@@ -159,6 +186,18 @@ mainmodule ParallelGravity {
 #endif
   //SIDM
   PUPable SIDMSmoothParams;
+#ifdef FDM
+  PUPable FDMDensitySmoothParams;
+  PUPable FDMGradSmoothParams;
+  PUPable FDMForceSmoothParams;
+  PUPable FDMRhoOutputParams;
+  PUPable FDMQOutputParams;
+#ifdef FDM_DEBUG
+  PUPable FDMAccOutputParams;
+#endif
+  PUPable FDMGradOutputParams;
+  PUPable FDMEOutputParams;
+#endif
 #ifdef COLLISION
   PUPable CollisionSmoothParams;
 #endif
@@ -180,7 +219,6 @@ mainmodule ParallelGravity {
   PUPable DivVOutputParams;
   PUPable PDVOutputParams;
   PUPable MuMaxOutputParams;
-  PUPable BSwOutputParams;
   PUPable CsOutputParams;
   PUPable EDotOutputParams;
   PUPable Cool0OutputParams;
@@ -213,8 +251,15 @@ mainmodule ParallelGravity {
   PUPable IOrderOutputParams;
   PUPable IGasOrderOutputParams;
   PUPable iNSIDMOutputParams;
-
-
+  #ifdef HYPCOND
+  PUPable QCondOutputParams;
+  #endif
+  #ifdef MHD
+  PUPable BFieldOutputParams;
+  PUPable CurlBFieldOutputParams;
+  PUPable DivBFieldOutputParams;
+  PUPable BCleanFieldOutputParams;
+  #endif
   mainchare [migratable] Main {
     entry Main(CkArgMsg*);
     entry [threaded] void setupICs();
@@ -239,11 +284,17 @@ mainmodule ParallelGravity {
   group [migratable] ReductionHelper {
     entry ReductionHelper();
     entry void countTreePieces(const CkCallback &cb);
-    entry [nokeep] void evaluateBoundaries(SFC::Key keys[n], const int n, int isRefine, const CkCallback& cb);
+    entry [nokeep] void evaluateBoundaries(SFC::Key keys[n], const int n, int isRefine, int maxRung, const CkCallback& cb);
 
     entry void evaluateBoundaries(const CkBitVector &binsToSplit, const CkCallback& cb);
   };
 #endif
+  group [migratable] TreePieceReplica {
+    entry TreePieceReplica();
+    entry [expedited] void fillRequestNodeFromReplica(CkCacheRequestMsg<KeyType> *msg);
+    entry [expedited] void recvTreePiece(TreeReplicaMsg *msg);
+    entry void clearTable(bool active, const CkCallback &cb);
+  };
 
   chare [migratable] Sorter {
     entry Sorter();
@@ -251,7 +302,8 @@ mainmodule ParallelGravity {
     entry [threaded]
 	void startSorting(const CkGroupID& dataManagerID,
         		const double toler,
-        		const CkCallback& cb, bool decompose);
+        		const CkCallback& cb, bool decompose,
+        		int maxRung);
     entry void collectEvaluations(CkReductionMsg* m);
     entry void collectORBCounts(CkReductionMsg* m);
     entry void finishPhase(CkReductionMsg* m);
@@ -269,7 +321,22 @@ mainmodule ParallelGravity {
         uint64_t bins[n - 1], const int n,
         const CkCallback& cb);
     entry void clearRegisteredPieces(const CkCallback& cb);
+    entry void requestRemoteMomentsNode(int n, const Tree::NodeKey keys[n],
+                                        int piece, const int senders[n]);
+    entry void ballQuery(int n, const char data[n]);
+    entry void ballQueryDtNew(int n, const char data[n]);
+    entry void ballQueryStats(const CkCallback& cb);
+    entry void collectEmptiedDomains(const CkCallback& cb);
+    entry void dropEmptyDomains(const int n, const int places[n],
+                                const CkCallback& cb);
     entry void combineLocalTrees(CkReductionMsg *m);
+    entry void freeOldPartShare();
+    entry void startNodeShuffle(CkReductionMsg *m);
+    entry void acceptNodeShuffle(int srcNode, int nBins, ShuffleBin bins[nBins],
+        int nLoads, double loads[nLoads], unsigned int parts[nLoads],
+        int nPart, int nGas, int nStar,
+        int iChunk, size_t offset, int nBytes, nocopypost char data[nBytes]);
+    entry void nodeShuffleSent(CkDataMsg *m);
 #ifdef CUDA
     entry void startLocalWalk();
 #ifdef GPU_LOCAL_TREE_WALK
@@ -290,13 +357,27 @@ mainmodule ParallelGravity {
 		       double dErgPerGmUnit, double dSecUnit, double dKpcUnit,
 			 COOLPARAM inParam, const CkCallback& cb);
     entry void dmCoolTableRead(double dTableData[nData], int nData, const CkCallback& cb);
-    entry void CoolingSetTime(double z, double dTime, const CkCallback& cb);
+    entry void CoolingSetTime(int gen, double z, double dTime, const CkCallback& cb);
     entry void SetStarCM(double dCenterOfMass[4], const CkCallback& cb);
     entry void memoryStats(const CkCallback& cb);
     entry void resetReadOnly(Parameters param, const CkCallback &cb);
     entry void initStarLog(std::string _fileName, const CkCallback &cb);
     entry void initLWData(const CkCallback& cb);
     entry void initHMStarLog(std::string _fileName, const CkCallback &cb);
+#ifdef MHD
+    entry void divBGhostSetup(const CkCallback& cb);
+    entry void divBGhostFree(const CkCallback& cb);
+    entry void divBCleanStatsCollect(const CkCallback& cb);
+    entry void reSmoothSavedNode(CkPointer<SmoothParams>, const CkCallback& cb);
+    entry void divBCleanStepNode(int activeRung, double dt, int iWhat,
+                                 const CkCallback& cb);
+    entry void divBGhostRefresh(const CkCallback& cb);
+    entry void divBGhostRecvRefresh(int iSrcNode, int nKeys, int64_t nPart,
+                                    uint64_t hash, int n, const double v[n]);
+    entry void divBGhostReturn(const CkCallback& cb);
+    entry void divBGhostRecvReturn(int iSrcNode, int nKeys, int64_t nPart,
+                                   uint64_t hash, int n, const double v[n]);
+#endif
   };
 
   array [1D] TreePiece {
@@ -339,11 +420,17 @@ mainmodule ParallelGravity {
     entry void recvTotalMass(CkReductionMsg *msg);
     entry void fillWriters(int64_t _nMaxOrder);
     entry void assignKeys(CkReductionMsg* m);
-    entry [nokeep] void evaluateBoundaries(SFC::Key keys[n], const int n, int isRefine, const CkCallback& cb);
+    entry void assignKeysBox(const OrientedBox<float> &box, const CkCallback &cb);
+    entry void keepKeysNoSort(const CkCallback &cb);
+    entry void driftDeferred(const CkCallback &cb);
+    entry [nokeep] void evaluateBoundaries(SFC::Key keys[n], const int n, int isRefine, int maxRung, const CkCallback& cb);
     entry void unshuffleParticles(CkReductionMsg* m);
     entry void acceptSortedParticles(ParticleShuffleMsg *);
+    entry void fillNodeShuffle();
+    entry void acceptNodeShuffleBin(intptr_t bufAddr, int iBin);
     entry void unshuffleParticlesWoDD(const CkCallback& cb);
     entry void shuffleAfterQD();
+    entry void updatePlace(const CkCallback& cb);
     entry void acceptSortedParticlesFromOther(ParticleShuffleMsg *);
 
     //ORB
@@ -364,36 +451,56 @@ mainmodule ParallelGravity {
     entry void kick(int iKickRung, double dDelta[MAXRUNG+1], int bClosing,
 	    int bNeedVPred, int bGasIsothermal, double dMaxEnergy, double duDelta[MAXRUNG+1],
         double gammam1, double dThermalCondSatCoeff,
-        double dMultiPhaseMaxTime, double dMultiPhaseMinTemp, double dEvapCoeff, const CkCallback& cb);
+        double dMultiPhaseMaxTime, double dMultiPhaseMinTemp, double dEvapCoeff,
+        int nSmooth, const CkCallback& cb);
     entry void initAccel(int iKickRung, const CkCallback& cb);
     entry void applyFrameAcc(int iKickRung, Vector3D<double> frameAcc, const CkCallback& cb);
     entry void externalForce(int activeRung, const ExternalForce& exForce, int bKepStep,
                        const CkCallback& cb);
+#ifdef OUTURBDRIVER
+    entry void outurbPass(int iOperation, const OUTurbForcing& forcing,
+                          int iActiveRung, int bUpdateCached,
+                          Vector3D<double> vMean, Vector3D<double> aMean,
+                          const CkCallback& cb);
+#endif
 #ifdef COOLING_MOLECULARH
     entry void distribLymanWerner(const CkCallback& cb);
 #endif
 #ifdef COLLISION
-    entry void adjust(int iKickRung, int bCollStep, int bEpsAccStep,
+    entry void adjust(int iKickRung, int bCollStep, int bEpsAccStep, int bEpsAccH,
            int bGravStep, int bKepStep, int bSphStep,
-           int bViscosityLimitdt, double dEta, double dEtaCourant,
+           double dEta, double dEtaCourant,
            double dEtauDot, double dDiffCoeff, double dEtaDiffusion,
            double dDelta, double dAccFac,
            double dCosmoFac, double dhMinOverSoft,
                    double dResolveJeans,
+	      double dFDMDtFac,
 	      int bDoGas,
 	      const CkCallback& cb);
 #else
-    entry void adjust(int iKickRung, int bEpsAccStep,
+    entry void adjust(int iKickRung, int bEpsAccStep, int bEpsAccH,
            int bGravStep, int bSphStep,
-           int bViscosityLimitdt, double dEta, double dEtaCourant,
+           double dEta, double dEtaCourant,
            double dEtauDot, double dDiffCoeff, double dEtaDiffusion,
            double dDelta, double dAccFac,
            double dCosmoFac, double dhMinOverSoft,
                    double dResolveJeans,
+	      double dFDMDtFac,
 	      int bDoGas,
 	      const CkCallback& cb);
 #endif
     entry void truncateRung(int iCurrMaxRung, const CkCallback& cb);
+    entry void SingleStep(int iCurrMaxRung, int iKickRung, const CkCallback &cb);
+    entry void closeSubstep(const KickArgs &kickA, const UDotArgs &uDotA,
+                            const CoolTimeArgs &cool, int iEmergRung,
+                            double dEmergDelta, double dEmergThresh,
+                            const AdjustArgs &adjA, const CkCallback &cbAdjust,
+                            const CkCallback &cbEmerg);
+    entry void openSubstep(int iTruncRung, const CoolTimeArgs &cool,
+                           const UDotArgs &uDotA, int bKick, const KickArgs &kickA,
+                           const DriftArgs &driftA, int iHalf, int iHalfRung,
+                           const DriftArgs &driftB, int bBuildTree, int iCountRung,
+                           const CkCallback &cb, const CkCallback &cbCount);
     entry void rungStats(const CkCallback& cb);
     entry void countActive(int activeRung, const CkCallback& cb);
     entry void countType(int iType, const CkCallback& cb);
@@ -411,6 +518,8 @@ mainmodule ParallelGravity {
 		     double dvDelta, double duDelta, int nGrowMass,
 		     bool buildTree, double dMaxEnergy, const CkCallback& cb);
     entry void starCenterOfMass(const CkCallback& cb);
+    entry void calcMaxVals(const CkCallback& cb);
+    entry void calcMinVals(const CkCallback& cb);
     entry void calcEnergy(const CkCallback& cb);
     entry void colNParts(const CkCallback &cb);
     entry [nokeep] void newOrder(const NewMaxOrder nStarts[n], const int n, int bUseStoch,
@@ -423,20 +532,46 @@ mainmodule ParallelGravity {
     entry void growMass(int nGrowMass, double dDeltaM, const CkCallback& cb);
     entry void InitEnergy(double dTuFac, double z, double dTime, double gammam1,
 			const CkCallback& cb);
+    entry void InitBFieldOverRho(const CkCallback& cb);
+    entry void updatefBall(int nSmooth, double gamma, int bStarting, int bFlagged, const CkCallback& cb);
+    entry void updatefDensityQ(const CkCallback& cb);
+    entry void restoreCorrDensity(int nSmooth, const CkCallback& cb);
+    entry void corrStartSph(int nSmooth, int activeRung, int bActivesOnly, double dBallMaxFac, int bDrifted, const CkCallback& cb);
+#ifdef FDM
+    entry void fdmHPrep(int bAll, double dFac, const CkCallback& cb);
+    entry void fdmSoftH(const CkCallback& cb);
+#endif
+    entry void divBCleanStep(int activeRung, double dt, int iWhat, const CkCallback& cb);
+    entry void divBCleanStats(int activeRung, double dtFacCourant, int iWhat,
+                              double dArg, const CkCallback& cb);
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+    entry void entropyMeanContrib(const CkCallback& cb);
+    entry void applyEntropyMean(double mean, const CkCallback& cb);
+#endif
+#ifdef MHD
+    entry void fluxSumContrib(const CkCallback& cb);
+    entry void applyFluxShift(double dBx, double dBy, double dBz, int iWeight, const CkCallback& cb);
+#endif
     entry void updateuDot(int activeRung, double duDelta[MAXRUNG+1],
-    	       		double dStartTime[MAXRUNG+1], int bCool, int bAll,
-			int bUpdateState, double dResolveJeans, double gammam1, const CkCallback& cb);
+    	       		double dStartTime[MAXRUNG+1], int iCoolGen, double dCoolZ,
+			double dCoolTime, int bCool, int bAll,
+			int bUpdateState, double dResolveJeans, double gammam1,
+			int bCkLoop, int iListRung, double dBallMaxFac,
+			const CkCallback& cb);
     entry void ballMax(int activeRung, double dFac, const CkCallback& cb);
-    entry void sphViscosityLimiter(int bOn, int activeRung,
-	const CkCallback& cb);
     entry void getAdiabaticGasPressure(double gamma, double gammam1, double dTuFac, double dThermalCondCoeff,
         double dThermalCond2Coeff, double dThermalCondSatCoeff, double dThermalCond2SatCoeff,
-        double dEvapMinTemp, double dDtCourantFac, double dResolveJeans, const CkCallback &cb);
+        double dEvapMinTemp, double dDtCourantFac, double dResolveJeans,
+        const CkCallback &cb);
     entry void getCoolingGasPressure(double gamma, double gammam1, double dThermalCondCoeff,
         double dThermalCond2Coeff, double dThermalCondSatCoeff, double dThermalCond2SatCoeff,
-        double dEvapMinTemp, double dDtCourantFac, double dResolveJeans, const CkCallback &cb);
+        double dEvapMinTemp, double dDtCourantFac, double dResolveJeans,
+        const CkCallback &cb);
 #ifdef SPLITGAS
     entry void SplitGas(double dInitGasMass,const CkCallback& cb);
+#endif
+#ifdef SUPERBUBBLE
+    entry void markHotFeedback(double dEvapMinTemp, double dTime, const CkCallback& cb);
 #endif
     entry void initRand(int iRand, const CkCallback &cb);
     entry void FormStars(Stfm param, double dTime, double dDelta, 
@@ -444,7 +579,7 @@ mainmodule ParallelGravity {
     entry void flushStarLog(const CkCallback& cb);
     entry void flushHMStarLog(const CkCallback& cb);
     entry void Feedback(Fdbk fb, double dTime, double dDelta,
-    	       		const CkCallback& cb);
+    	       		int bCkLoop, const CkCallback& cb);
     entry void massMetalsEnergyCheck(int bPreDist, const CkCallback& cb);
 #ifdef COLLISION
     entry void delEjected(double dDelDist, const CkCallback& cb);
@@ -483,15 +618,18 @@ mainmodule ParallelGravity {
     entry void startGravity(int activeRung, int bUseCpu_, double myTheta, const CkCallback &cb);
 
 #ifdef PUSH_GRAVITY
-    entry void startPushGravity(int am, double myTheta);
-    entry void recvPushBuckets(BucketMsg *);
-    entry void recvPushAccelerations(CkReductionMsg *);
+    entry void startPushGravity(int am, double myTheta, const CkCallback &cb);
+    entry void recvPushSlice(double totalMass, double nContrib, int n, double values[n]);
 #endif
 
     entry void startSmooth(CkPointer<SmoothParams>, int iLowhFix, int nSmooth,
 				    double dfBall2OverSoft2, const CkCallback &cb);
     entry void startReSmooth(CkPointer<SmoothParams>, const CkCallback &cb);
     entry void startMarkSmooth(CkPointer<SmoothParams>, const CkCallback &cb);
+    entry void gatherMarkActives(int activeRung, int nSmoothGrown,
+                                 const CkCallback &cb);
+    entry [nokeep] void markActivesLocal(int iGen, int bGather, int n, double data[n],
+                                         const CkCallback &cb);
     entry void finishNodeCache(const CkCallback &cb);
 
     entry
@@ -500,7 +638,8 @@ mainmodule ParallelGravity {
 #endif
           void requestRemoteMoments(const Tree::NodeKey key, int sender);
     entry void receiveRemoteMoments(Tree::NodeKey key, Tree::NodeType type,
-      int firstParticle, int numParticles, int remIdx, MultipoleMoments& moments,
+      int firstParticle, int numParticles, int remIdx, int remNode,
+      MultipoleMoments& moments,
       OrientedBox<double>& box, OrientedBox<double>& boxBall,
       unsigned int iParticleTypes, int64_t nSPH);
 
@@ -510,6 +649,7 @@ mainmodule ParallelGravity {
     entry void cudaFinishAllBuckets(int fromEwald);
 
     entry [notrace] void calculateReSmoothLocal();
+    entry void smoothSetupDone();
     entry [notrace] void calculateMarkSmoothLocal();
 
     entry void finishWalk();
@@ -521,9 +661,14 @@ mainmodule ParallelGravity {
     //	       unsigned int reqID);
     //entry void receiveParticle(GravityParticle part,
     //			   BucketGravityRequest &req);
+    entry void replicateTreePieces(const CkCallback& cb);
+    entry void recvAck();
+
     entry [expedited] void fillRequestParticles(CkCacheRequestMsg<KeyType> *msg);
     entry [expedited] void fillRequestSmoothParticles(CkCacheRequestMsg<KeyType> *msg);
     entry void flushSmoothParticles(CkCacheFillMsg<KeyType> *msg);
+    entry void ballQueryReply(int n, const char data[n]);
+    entry void ballQueryAck(int iSeq);
     entry [local] void receiveParticlesCallback(ExternalGravityParticle *egp, int num, int chunk, int reqID, Tree::NodeKey &remoteBucket, int awi, void *source);
     entry [local] void receiveParticlesFullCallback(GravityParticle *egp, int num, int chunk, int reqID, Tree::NodeKey &remoteBucket, int awi, void *source);
 
@@ -551,7 +696,7 @@ mainmodule ParallelGravity {
   group [migratable] Writer {
     entry Writer();
     entry void receive(std::vector<GravityParticle> vPart, std::vector<extraSPHData>,
-                 std::vector<extraStarData>);
+                 std::vector<extraStarData>, std::vector<double> vInterMass);
     entry void clear(int64_t nTotal, int64_t nSPH, int64_t nDark, int64_t nStar,
                const CkCallback& cb);
     entry void reOrder(const CkCallback& cb);
@@ -594,6 +739,12 @@ mainmodule ParallelGravity {
                              const bool bDoubleVel,
 			     const int bCool, const CkCallback& cb);
     entry void outputBinary(Ck::IO::Session, CkReference<OutputParams>);
+    entry void outputBinaryBlocks(CkReference<OutputParams> params,
+                                  int64_t nFileBytes, int iRotate,
+                                  const CkCallback& cb);
+    entry void receiveArrayBlock(int64_t iBlock, int64_t nBlockBytes,
+                                 int64_t iInBlock, int nPiece,
+                                 char piece[nPiece], std::string fileName);
     entry void outputBinaryStart(CkReference<OutputParams> params,
                                  int64_t nStart, const CkCallback& cb);
     entry void outputASCII(CkReference<OutputParams>, int bParaWrite,
@@ -611,6 +762,24 @@ mainmodule ParallelGravity {
   array [1D] LvArray {
       entry LvArray();
   };
+
+  group [migratable] CoolingMgr {
+      entry CoolingMgr();
+#ifdef CUDACOOL
+      entry void gpuLaunch();
+      entry void gpuDone();
+      entry void gpuFinish(int iBatch);
+#endif
+  };
+
+#ifdef PUSH_GRAVITY
+  group [migratable] PushGravityMgr {
+      entry PushGravityMgr();
+      entry [nokeep] void pushBuckets(CkReductionMsg *);
+      entry void pushContinue();
+      entry [nokeep] void pushResults(CkReductionMsg *);
+  };
+#endif
 
   group [migratable] PETreeMerger {
     entry PETreeMerger();

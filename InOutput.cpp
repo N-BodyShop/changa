@@ -14,11 +14,33 @@
 #include "InOutput.h"
 #include "ckio.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <cstring>
 #include <float.h>
 
 using namespace TypeHandling;
 using namespace SFC;
 using namespace std;
+
+#ifdef MHD
+/// The cleaning state of a gas particle read from an IC.  psi starts at zero
+/// unless its array is read after the particles; the cleaning reads psi, and
+/// its first statistics read divB, before any pass sets them.
+static void initMHDFields(GravityParticle &p)
+{
+    p.BDot() = 0.0;
+    p.BClean() = 0.0;
+    p.BCleanPred() = 0.0;
+    p.BCleanDot() = 0.0;
+    p.divB() = 0.0;
+    p.curlB() = 0.0;
+#ifdef MHD_ENERGYDEBUG
+    p.eDebug() = 0.0;
+    p.eDebugRate() = 0.0;
+#endif
+}
+#endif
 
 template <typename TPos, typename TVel>
 void load_tipsy_gas(Tipsy::TipsyReader &r, GravityParticle &p, double dTuFac) 
@@ -56,6 +78,36 @@ void load_tipsy_gas(Tipsy::TipsyReader &r, GravityParticle &p, double dTuFac)
     p.fESNrate() = 0.0;
     p.fTimeCoolIsOffUntil() = 0.0;
     p.dTimeFB() = 0.0;
+    p.vSig() = sqrt(gamma*gammam1*p.uPred());
+#ifdef MHD
+    initMHDFields(p);
+#endif
+#ifdef SPIN
+    p.Lerr() = 0.0;
+    p.LerrPred() = 0.0;
+    p.LerrDot() = 0.0;
+#endif
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+   p.fDivv_PdV() = 0.0;
+#endif
+#ifdef CORRPARTITION
+   p.fDensityQ() = gp.rho;
+   p.fDensity0() = gp.rho;
+   p.fDivvCGradH() = 1.0;
+   p.divr() = 3.0;
+   p.faceNorm() = 1.0;
+#ifdef CORRPARTITION_AV
+   p.CullenAlpha() = 1.0;  // the switch starts on
+   p.TimeDivV() = FLT_MAX; // no partition Q yet
+#endif
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+   p.sErr() = 0.0;
+   p.sErrPred() = 0.0;
+   p.dsErr() = 0.0;
+   p.duErrDot() = 0.0;
+   p.uErrC() = 0.0;
+#endif
+#endif
 #ifdef NEED_DT
     p.dt = FLT_MAX;
 #endif
@@ -76,6 +128,12 @@ void load_tipsy_gas(Tipsy::TipsyReader &r, GravityParticle &p, double dTuFac)
     p.fPromoteSum() = 0.0;
     p.fPromoteSumuPred() = 0.0;
     p.fPromoteuPredInit() = 0.0;
+#endif
+#ifdef HYPCOND
+    p.QCond() = 0.0;
+    p.QCondPred() = 0.0;
+    p.QCondTarget() = 0.0;
+    p.fTauCond() = 0.0;
 #endif
 }
 
@@ -189,6 +247,18 @@ void TreePiece::loadTipsy(const std::string& filename,
         LBTurnInstrumentOff();
         basefilename = filename;
 
+        // Only the loading pieces open the file: with millions of pieces,
+        // an open per piece swamps the file system. Main gives the other
+        // pieces the particle totals with setNParts() after the load.
+        bool skipLoad = !isLoadingPiece(thisIndex, numTreePieces);
+
+        if(skipLoad){
+          myNumParticles = 0;
+          nStartRead = -1;
+          contribute(cb);
+          return;
+        }
+
 	Tipsy::TipsyReader r(filename, bDoublePos, bDoubleVel);
 	if(!r.status()) {
 		cerr << thisIndex << ": TreePiece: Fatal: Couldn't open tipsy file!" << endl;
@@ -202,15 +272,6 @@ void TreePiece::loadTipsy(const std::string& filename,
 	nTotalDark = tipsyHeader.ndark;
 	nTotalStar = tipsyHeader.nstar;
 	dStartTime = tipsyHeader.time;
-
-        bool skipLoad = !isLoadingPiece(thisIndex, numTreePieces);
-
-        if(skipLoad){
-          myNumParticles = 0;
-          nStartRead = -1;
-          contribute(cb);
-          return;
-        }
 
         // find your load offset into input file
         int myIndex = CkMyPe();
@@ -311,6 +372,10 @@ void TreePiece::loadTipsy(const std::string& filename,
 #ifdef SIDMINTERACT
 		myParticles[i+1].iNSIDMInteractions = 0;
 #endif
+#ifdef FDM
+		myParticles[i+1].fdmE = 0.0;
+		myParticles[i+1].fdmEDot = 0.0;
+#endif
 		myParticles[i+1].rung = 0;
 		myParticles[i+1].fBall = 0.0;
 		myParticles[i+1].iOrder = i + startParticle;
@@ -355,9 +420,14 @@ void TreePiece::getMaxIOrds(const CkCallback& cb)
 
 void TreePiece::readTipsyArray(OutputParams& params, const CkCallback& cb)
 {
+    clearRungBounds();  // the array may hold rungs
     params.dm = dm; // pass cooling information
+    if(myNumParticles == 0) {   // nothing to read: don't open the file
+        contribute(cb);
+        return;
+    }
     FILE *infile = CmiFopen((params.fileName+"." + params.sTipsyExt).c_str(),
-                            "r+");
+                            "r");
     if(infile == NULL)
         CkError("Bad open of %s.%s: %s\n", params.fileName.c_str(),
                 params.sTipsyExt.c_str(), strerror(errno));
@@ -609,6 +679,13 @@ static void load_NC_gas(std::string filename, int64_t startParticle,
         myParts[i].fESNrate() = 0.0;
         myParts[i].fTimeCoolIsOffUntil() = 0.0;
         myParts[i].dTimeFB() = 0.0;
+#ifdef MHD
+        initMHDFields(myParts[i]);
+#endif
+#ifdef CORRPARTITION_AV
+        myParts[i].CullenAlpha() = 1.0;
+        myParts[i].TimeDivV() = FLT_MAX;
+#endif
 #ifdef NEED_DT
         myParts[i].dt = FLT_MAX;
 #endif
@@ -629,6 +706,12 @@ static void load_NC_gas(std::string filename, int64_t startParticle,
         myParts[i].fPromoteSum() = 0.0;
         myParts[i].fPromoteSumuPred() = 0.0;
         myParts[i].fPromoteuPredInit() = 0.0;
+#endif
+#ifdef HYPCOND
+        myParts[i].QCond() = 0.0;
+        myParts[i].QCondPred() = 0.0;
+        myParts[i].QCondTarget() = 0.0;
+        myParts[i].fTauCond() = 0.0;
 #endif
         }
 
@@ -943,6 +1026,10 @@ void TreePiece::loadNChilada(const std::string& filename,
 #ifdef SIDMINTERACT
             myParticles[i+1].iNSIDMInteractions = 0;
 #endif
+#ifdef FDM
+            myParticles[i+1].fdmE = 0.0;
+            myParticles[i+1].fdmEDot = 0.0;
+#endif
 #ifdef SPLITGAS
             if(myParticles[i+1].iOrder < nTotalSPH) myParticles[i+1].iSplitOrder() = i + nStartRead;
             if(myParticles[i+1].iOrder >= nTotalSPH) myParticles[i+1].iOrder  += nTotalSPH;
@@ -960,6 +1047,7 @@ void TreePiece::loadNChilada(const std::string& filename,
 void TreePiece::readFloatBinary(OutputParams& params, int bParaRead,
     const CkCallback& cb)
 {
+    clearRungBounds();  // the array may hold rungs
     FieldHeader fh;
     void *data;
     int64_t startParticle = nStartRead;
@@ -1102,13 +1190,14 @@ void Writer::setupWrite(int iStage, // stage of scan
         if(thisIndex == (int) CkNumPes()-1)
             assert(nStartWrite+vMyParticles.size() == nTotalParticles);
 	nSetupWriteStage = -1;	// reset for next time.
+	bStartWriteReady = true;
 	parallelWrite(0, cb, filename, dTime, dvFac, duTFac, bDoublePos,
                       bDoubleVel, bCool);
 	}
     }
 
 /// @brief Control the parallelism in the tipsy output by breaking it
-/// up into nIOProcessor pieces.
+/// up into nIOProcessor pieces (0: one per process).
 /// @param iPass What pass we are on in the parallel write.  The
 /// initial call should be with "0".
 
@@ -1128,21 +1217,27 @@ void Writer::parallelWrite(int iPass, const CkCallback& cb,
     tipsyHeader.nstar = nTotalStar;
     tipsyHeader.ndark = nTotalParticles - (nTotalSPH + nTotalStar);
 
-    if(nIOProcessor == 0) {	// use them all
-	Tipsy::TipsyWriter wAll(filename, tipsyHeader, false, bDoublePos,
-                                bDoubleVel);
-	writeTipsy(wAll, vMyParticles, dvFac, duTFac, bDoublePos, bDoubleVel,
-                   bCool);
-	contribute(cb);
-	return;
-	}
-    int nSkip = CkNumPes()/nIOProcessor;
+    // nIOProcessor 0 (the default): one writer per process at a time, as
+    // the array files; many PEs writing into one file at once are slower on
+    // parallel file systems.  nIOProcessor = CkNumPes() lets every PE write.
+    const int nWriters = nIOProcessor > 0 ? nIOProcessor : CkNumNodes();
+    int nSkip = CkNumPes()/nWriters;
     if(nSkip == 0)
 	nSkip = 1;
     if(thisIndex%nSkip != iPass) { // N.B. this will only be the case
 				   // for the first pass.
 	return;
 	}
+    // The previous writer's turn can arrive before this element's offset
+    // scan has finished (its scan messages may be requeued): wait for it,
+    // or the particles go to the wrong place in the file.
+    if(!bStartWriteReady) {
+	thisProxy[thisIndex].parallelWrite(iPass, cb, filename, dTime, dvFac,
+					   duTFac, bDoublePos, bDoubleVel,
+					   bCool);
+	return;
+	}
+    bStartWriteReady = false;
 
     Tipsy::TipsyWriter w(filename, tipsyHeader, false, bDoublePos, bDoubleVel);
     writeTipsy(w, vMyParticles, dvFac, duTFac, bDoublePos, bDoubleVel, bCool);
@@ -1489,9 +1584,11 @@ void TreePiece::fillWriters(int64_t _nMaxOrder)
                 std::vector<GravityParticle> vPartOut;
                 std::vector<extraSPHData> vSPHOut;
                 std::vector<extraStarData> vStarOut;
+                std::vector<double> vInterMassOut;
 
                 for(GravityParticle *pPart = binBegin; pPart < binEnd; pPart++) {
                     vPartOut.push_back(*pPart);
+                    vInterMassOut.push_back(pPart->interMass);
                     if(pPart->isGas()) {
                         vSPHOut.push_back(*(extraSPHData *)pPart->extraData);
 		    }
@@ -1502,7 +1599,8 @@ void TreePiece::fillWriters(int64_t _nMaxOrder)
                 if (verbosity>=3)
                     CkPrintf("me:%d to:%d how many:%ld\n",thisIndex, iPe,
                              (binEnd-binBegin));
-                writeProxy[iPe].receive(vPartOut, vSPHOut, vStarOut);
+                writeProxy[iPe].receive(vPartOut, vSPHOut, vStarOut,
+                                        vInterMassOut);
 	    }
             if(&myParticles[myNumParticles+1] <= binEnd)
                 break;
@@ -1537,10 +1635,15 @@ void Writer::clear(int64_t nTotal, int64_t nSPH, int64_t nDark, int64_t nStar,
 /// @param vPart Particle data
 /// @param vSPH  extraData for SPH particles
 /// @param vStar  extraData for Star particles
+/// @param vInterMass  interMass of the particles, which
+/// GravityParticle::pup() does not carry (the .dom output's domain,
+/// TreePiece::assignDomain())
 ///
 void Writer::receive(std::vector<GravityParticle> vPart, std::vector<extraSPHData> vSPH,
-                     std::vector<extraStarData> vStar) 
+                     std::vector<extraStarData> vStar, std::vector<double> vInterMass) 
 {
+    for(size_t i = 0; i < vPart.size(); i++)
+        vPart[i].interMass = vInterMass[i];
     vMyParticles.insert(vMyParticles.end(), vPart.begin(), vPart.end());
     vMySPHParticles.insert(vMySPHParticles.end(), vSPH.begin(), vSPH.end());
     vMyStarParticles.insert(vMyStarParticles.end(), vStar.begin(), vStar.end());
@@ -1866,6 +1969,34 @@ void Main::outputBinary(OutputParams& params, // specifies
         }
     
     params.iTypeWriting = 0;
+    if(params.iBinaryOut != 6 && bParaWrite) {
+        // Tipsy array: the Writers encode their parts and the owners of
+        // aligned blocks of the file write them
+        // (Writer::outputBinaryBlocks()); then the header gets the count.
+        static int iRotate = 0;  // moves the block owners between arrays
+        std::string fileName = params.fileName+"."+params.sTipsyExt;
+        FILE *outfile = CmiFopen(fileName.c_str(), "w");
+        CkMustAssert(outfile != NULL, "Can't create tipsy array file");
+        CmiFclose(outfile);
+        int64_t nFileBytes = nTotalParticles*(params.bFloat ? sizeof(float)
+                                                            : sizeof(int));
+        if(params.bVector)
+            nFileBytes *= 3;
+        nFileBytes += sizeof(int);
+        writeProxy[0].outputBinaryStart(params, 0, CkCallbackResumeThread());
+        writeProxy.outputBinaryBlocks(params, nFileBytes, iRotate++,
+                                      CkCallbackResumeThread());
+        outfile = CmiFopen(fileName.c_str(), "r+");
+        CkMustAssert(outfile != NULL, "Can't open tipsy array file");
+        XDR xdrs;
+        xdrstdio_create(&xdrs, outfile, XDR_ENCODE);
+        int iDum = (int)nTotalParticles;
+        xdr_int(&xdrs, &iDum);
+        xdr_destroy(&xdrs);
+        CmiFclose(outfile);
+        cb.send();
+        return;
+        }
     if(params.iBinaryOut != 6) {
         Ck::IO::open(params.fileName+"."+params.sTipsyExt,
                      CkCallback(CkIndex_Main::cbOpen(0), thishandle),
@@ -2144,6 +2275,119 @@ void Writer::minmaxNCOut(OutputParams& params, const CkCallback& cb)
 /// Output a Tipsy XDR binary float array file.
 void Writer::outputBinary(Ck::IO::Session session, OutputParams& params)
 {
+    char *buf;
+    size_t nBytes, iOffset;
+    if(packBinary(params, buf, nBytes, iOffset)) {
+        Ck::IO::write(session, buf, nBytes, iOffset);
+        delete [] buf;
+        }
+}
+
+/// Tipsy array files are written in aligned blocks of this size, each by one
+/// PE, its owner.  It is a multiple of the usual stripe sizes of parallel
+/// file systems, so no stripe is written from two nodes.
+static const int64_t nArrayBlockBytes = 16 << 20;
+
+/// The PE that writes block iBlock of an array file of nBlocks blocks.  The
+/// owners are spread over the processes and move with iRotate.
+static int arrayBlockOwner(int64_t iBlock, int64_t nBlocks, int iRotate)
+{
+    return (int)((iBlock*CkNumPes()/nBlocks + iRotate) % CkNumPes());
+}
+
+/// @brief Write my part of a tipsy array file (created by
+/// Main::outputBinary()) of nFileBytes bytes: encode it and send it to the
+/// owners of the blocks it falls in, who write whole blocks
+/// (receiveArrayBlock()).  This replaces a CkIO write session, which syncs
+/// each writer's part to disk.  Contributes to cb when the blocks this PE
+/// owns are written.
+void Writer::outputBinaryBlocks(OutputParams& params, int64_t nFileBytes,
+                                int iRotate, const CkCallback& cb)
+{
+    const int64_t nBlocks = (nFileBytes + nArrayBlockBytes - 1)/nArrayBlockBytes;
+    const std::string fileName = params.fileName+"."+params.sTipsyExt;
+    cbArrayBlocks = cb;
+    nArrayBlocksOwned = 0;
+    for(int64_t iBlock = 0; iBlock < nBlocks; iBlock++)
+        if(arrayBlockOwner(iBlock, nBlocks, iRotate) == CkMyPe())
+            nArrayBlocksOwned++;
+
+    char *buf;
+    size_t nBytes, iOffset;
+    if(packBinary(params, buf, nBytes, iOffset)) {
+        size_t nSent = 0;
+        while(nSent < nBytes) {
+            const int64_t iPos = iOffset + nSent;
+            const int64_t iBlock = iPos/nArrayBlockBytes;
+            const int64_t iInBlock = iPos - iBlock*nArrayBlockBytes;
+            const int64_t nPiece = std::min<int64_t>(nBytes - nSent,
+                                                     nArrayBlockBytes - iInBlock);
+            const int64_t nBlockBytes
+                = std::min<int64_t>(nArrayBlockBytes,
+                                    nFileBytes - iBlock*nArrayBlockBytes);
+            thisProxy[arrayBlockOwner(iBlock, nBlocks, iRotate)]
+                .receiveArrayBlock(iBlock, nBlockBytes, iInBlock, (int) nPiece,
+                                   buf + nSent, fileName);
+            nSent += nPiece;
+            }
+        delete [] buf;
+        }
+    arrayBlocksCheckDone();
+}
+
+/// @brief A piece of block iBlock (nBlockBytes long) of a tipsy array file,
+/// at iInBlock in the block.  When the block is complete, write it with
+/// one pwrite() at its aligned place in the file, without a sync.
+void Writer::receiveArrayBlock(int64_t iBlock, int64_t nBlockBytes,
+                               int64_t iInBlock, int nPiece, const char *piece,
+                               const std::string &fileName)
+{
+    ArrayBlock &block = mArrayBlocks[iBlock];
+    if(block.data.empty())
+        block.data.resize(nBlockBytes);
+    CkAssert(iInBlock + nPiece <= nBlockBytes);
+    memcpy(&block.data[iInBlock], piece, nPiece);
+    block.nFilled += nPiece;
+    CkAssert(block.nFilled <= (size_t) nBlockBytes);
+    if(block.nFilled < (size_t) nBlockBytes)
+        return;
+
+    int fd = open(fileName.c_str(), O_WRONLY);
+    CkMustAssert(fd >= 0, "Can't open tipsy array file");
+    const char *p = block.data.data();
+    size_t nLeft = nBlockBytes;
+    off_t iOff = iBlock*nArrayBlockBytes;
+    while(nLeft > 0) {
+        ssize_t n = pwrite(fd, p, nLeft, iOff);
+        if(n < 0 && errno == EINTR)
+            continue;
+        CkMustAssert(n > 0, "Can't write tipsy array file");
+        p += n;
+        nLeft -= n;
+        iOff += n;
+        }
+    CkMustAssert(close(fd) == 0, "Can't close tipsy array file");
+    mArrayBlocks.erase(iBlock);
+    nArrayBlocksWritten++;
+    arrayBlocksCheckDone();
+}
+
+/// Contribute once my part is sent and the blocks I own are written.
+void Writer::arrayBlocksCheckDone()
+{
+    if(nArrayBlocksOwned < 0 || nArrayBlocksWritten < nArrayBlocksOwned)
+        return;
+    nArrayBlocksOwned = -1;
+    nArrayBlocksWritten = 0;
+    contribute(cbArrayBlocks);
+}
+
+/// @brief Encode my part of an array output (XDR) into a new buffer.
+/// @return false if I have nothing to write; else buf (to be deleted by
+/// the caller), its size nBytes and its offset iOffset in the file.
+bool Writer::packBinary(OutputParams& params, char *&buf, size_t &nBytes,
+                        size_t &iOffset)
+{
     XDR xdrs;
     params.dm = dm; // pass cooling information
 
@@ -2177,8 +2421,8 @@ void Writer::outputBinary(Ck::IO::Session session, OutputParams& params)
             CkAbort("Bad writing type.");
         }
 
-    size_t nBytes = nMyParts*sizeof(float);
-    size_t iOffset = nStartWrite*sizeof(float);
+    nBytes = nMyParts*sizeof(float);
+    iOffset = nStartWrite*sizeof(float);
     if(!params.bFloat) {
         if(params.iBinaryOut == 6) {
             nBytes = nMyParts*sizeof(int64_t);
@@ -2202,9 +2446,9 @@ void Writer::outputBinary(Ck::IO::Session session, OutputParams& params)
         }
 
     if(nBytes == 0)     // nothing for this piece to do.
-        return;
+        return false;
 
-    char *buf = new char[nBytes];
+    buf = new char[nBytes];
     CkAssert(nBytes < UINT_MAX); // Documentation for xdrmem_create()
                                  // specifies unsigned int.  Could be
                                  // a problem.
@@ -2279,8 +2523,7 @@ void Writer::outputBinary(Ck::IO::Session session, OutputParams& params)
         }
     CkAssert(nOut == nMyParts);
     xdr_destroy(&xdrs);
-    Ck::IO::write(session, buf, nBytes, iOffset);
-    delete [] buf;
+    return true;
 }
 
 //// Add all of the elements of a particle family to an opened ofstream for the

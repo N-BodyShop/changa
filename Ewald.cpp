@@ -1,5 +1,8 @@
 #include <assert.h>
 #include "ParallelGravity.h"
+#include "SimdUtils.h"
+#include <cstdint>
+#include <cstring>
 // Ewald summation code.
 // First implemented by Thomas Quinn and Joachim Stadel in PKDGRAV.
 
@@ -69,6 +72,291 @@ void QEVAL(MultipoleMoments mom, double gam[], double dx, double dy,
 }
 #endif
 
+/// @brief cos(h theta) and sin(h theta) for h = -hReps..hReps, by
+/// recurrence from h = 1; c and s point at the h = 0 element.
+template <class T>
+static inline void ewaldPhases(const T &theta, int hReps, T *c, T *s)
+{
+	c[0] = 1.0;
+	s[0] = 0.0;
+	if (hReps < 1) return;
+	c[1] = cos(theta);
+	s[1] = sin(theta);
+	for (int h = 2; h <= hReps; ++h) {
+		c[h] = c[h-1]*c[1] - s[h-1]*s[1];
+		s[h] = s[h-1]*c[1] + c[h-1]*s[1];
+	}
+	for (int h = 1; h <= hReps; ++h) {
+		c[-h] = c[h];
+		s[-h] = -s[h];
+	}
+}
+
+/*
+ ** exp, erf and erfc of the real-space sum.  On SimdDouble vectors they
+ ** are computed here (stdx would call libm lane by lane); erf and erfc
+ ** follow fdlibm's s_erf.c, the method of the libm functions: the same
+ ** intervals, rational approximations and coefficients.  exp(-x*x) is
+ ** shared by the closed form and erfc(x).  Without <experimental/simd>
+ ** the closed form calls the libm functions.
+ **
+ ** The erf and erfc coefficients and method are from fdlibm s_erf.c:
+ ** ====================================================
+ ** Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+ **
+ ** Developed at SunPro, a Sun Microsystems, Inc. business.
+ ** Permission to use, copy, modify, and distribute this
+ ** software is freely granted, provided that this notice
+ ** is preserved.
+ ** ====================================================
+ */
+#ifdef __cpp_lib_experimental_parallel_simd
+namespace {
+static const double
+	erx = 8.45062911510467529297e-01,
+	pp0 = 1.28379167095512558561e-01,
+	pp1 = -3.25042107247001499370e-01,
+	pp2 = -2.84817495755985104766e-02,
+	pp3 = -5.77027029648944159157e-03,
+	pp4 = -2.37630166566501626084e-05,
+	qq1 = 3.97917223959155352819e-01,
+	qq2 = 6.50222499887672944485e-02,
+	qq3 = 5.08130628187576562776e-03,
+	qq4 = 1.32494738004321644526e-04,
+	qq5 = -3.96022827877536812320e-06,
+	pa0 = -2.36211856075265944077e-03,
+	pa1 = 4.14856118683748331666e-01,
+	pa2 = -3.72207876035701323847e-01,
+	pa3 = 3.18346619901161753674e-01,
+	pa4 = -1.10894694282396677476e-01,
+	pa5 = 3.54783043256182359371e-02,
+	pa6 = -2.16637559486879084300e-03,
+	qa1 = 1.06420880400844228286e-01,
+	qa2 = 5.40397917702171048937e-01,
+	qa3 = 7.18286544141962662868e-02,
+	qa4 = 1.26171219808761642112e-01,
+	qa5 = 1.36370839120290507362e-02,
+	qa6 = 1.19844998467991074170e-02,
+	ra0 = -9.86494403484714822705e-03,
+	ra1 = -6.93858572707181764372e-01,
+	ra2 = -1.05586262253232909814e+01,
+	ra3 = -6.23753324503260060396e+01,
+	ra4 = -1.62396669462573470355e+02,
+	ra5 = -1.84605092906711035994e+02,
+	ra6 = -8.12874355063065934246e+01,
+	ra7 = -9.81432934416914548592e+00,
+	sa1 = 1.96512716674392571292e+01,
+	sa2 = 1.37657754143519042600e+02,
+	sa3 = 4.34565877475229228821e+02,
+	sa4 = 6.45387271733267880336e+02,
+	sa5 = 4.29008140027567833386e+02,
+	sa6 = 1.08635005541779435134e+02,
+	sa7 = 6.57024977031928170135e+00,
+	sa8 = -6.04244152148580987438e-02,
+	rb0 = -9.86494292470009928597e-03,
+	rb1 = -7.99283237680523006574e-01,
+	rb2 = -1.77579549177547519889e+01,
+	rb3 = -1.60636384855821916062e+02,
+	rb4 = -6.37566443368389627722e+02,
+	rb5 = -1.02509513161107724954e+03,
+	rb6 = -4.83519191608651397019e+02,
+	sb1 = 3.03380607434824582924e+01,
+	sb2 = 3.25792512996573918826e+02,
+	sb3 = 1.53672958608443695994e+03,
+	sb4 = 3.19985821950859553908e+03,
+	sb5 = 2.55305040643316442583e+03,
+	sb6 = 4.74528541206955367215e+02,
+	sb7 = -2.24409524465858183362e+01;
+
+typedef stdx::rebind_simd_t<std::uint64_t, SimdDouble> SimdBits;
+
+SIMD_INLINE SimdBits simdAsBits(const SimdDouble &x)
+{
+	SimdBits b;
+	static_assert(sizeof(b) == sizeof(x), "SimdBits and SimdDouble differ in size");
+	std::memcpy(static_cast<void *>(&b), &x, sizeof(b));
+	return b;
+}
+
+SIMD_INLINE SimdDouble simdFromBits(const SimdBits &b)
+{
+	SimdDouble x;
+	std::memcpy(static_cast<void *>(&x), &b, sizeof(x));
+	return x;
+}
+
+/// exp(hi + lo) for hi + lo <= 709, with lo small (an exact split of the
+/// argument): hi + lo = k ln2 + r, |r| <= ln2/2, and exp(r) by its Taylor
+/// series to r^13 (truncation error < 2^-57), times 2^k set in the
+/// exponent bits.  hi + lo < -708.7 (k < -1022) gives 0, where libm gives
+/// denormals down to -745.
+SIMD_INLINE SimdDouble ewExp(const SimdDouble &hi,
+			     const SimdDouble &lo = SimdDouble(0.0))
+{
+	const double invln2 = 1.44269504088896338700e+00;
+	const double ln2hi = 6.93147180369123816490e-01;
+	const double ln2lo = 1.90821492927058770002e-10;
+	const double shift = 6755399441055744.0;	// 1.5 2^52
+	const double c2 = 1.0/2, c3 = 1.0/6, c4 = 1.0/24, c5 = 1.0/120,
+		c6 = 1.0/720, c7 = 1.0/5040, c8 = 1.0/40320, c9 = 1.0/362880,
+		c10 = 1.0/3628800, c11 = 1.0/39916800, c12 = 1.0/479001600,
+		c13 = 1.0/6227020800.0;
+	SimdDouble v = hi + lo;
+	// k = round(v/ln2) by a rounding instruction, not by adding and
+	// subtracting 1.5 2^52, which reassociating fp modes (-ffast-math, icpx's
+	// default) fold away; t holds k in its low mantissa bits
+	SimdDouble k = rint(v*invln2);
+	SimdDouble t = k + shift;
+	SimdDouble r = ((hi - k*ln2hi) + lo) - k*ln2lo;
+	SimdDouble r2 = r*r, r4 = r2*r2;
+	// exp(r) - 1, the small terms summed first
+	SimdDouble u = r + (r2*(c2 + c3*r) + r4*(((c4 + c5*r) + r2*(c6 + c7*r))
+		+ r4*((c8 + c9*r) + r2*(c10 + c11*r) + r4*(c12 + c13*r))));
+	SimdDouble scale = simdFromBits((simdAsBits(t) << 52)
+					+ (std::uint64_t(1023) << 52));
+	return select(v < -708.7, SimdDouble(0.0), scale + scale*u);
+}
+
+/// R/S of erfc(x) = exp(-x*x-0.5625+R/S)/x for x >= 1.25, s = 1/(x*x);
+/// the second approximation from xSwitch on.
+SIMD_INLINE SimdDouble ewErfcRS(const SimdDouble &x, const SimdDouble &s,
+				double xSwitch)
+{
+	SimdDouble s2 = s*s, s4 = s2*s2;
+	SimdDouble R(0.0), S(1.0);
+	auto ma = x < xSwitch;
+	if (any_of(ma)) {
+		R = select(ma, (ra0 + ra1*s) + s2*(ra2 + ra3*s)
+			   + s4*((ra4 + ra5*s) + s2*(ra6 + ra7*s)), R);
+		S = select(ma, (1.0 + sa1*s) + s2*(sa2 + sa3*s)
+			   + s4*((sa4 + sa5*s) + s2*(sa6 + sa7*s) + s4*sa8), S);
+	}
+	if (!all_of(ma)) {
+		R = select(ma, R, (rb0 + rb1*s) + s2*(rb2 + rb3*s)
+			   + s4*((rb4 + rb5*s) + s2*rb6));
+		S = select(ma, S, (1.0 + sb1*s) + s2*(sb2 + sb3*s)
+			   + s4*((sb4 + sb5*s) + s2*(sb6 + sb7*s)));
+	}
+	return R/S;
+}
+
+/// erfc(x), or -erf(x) if bErf, for x > 0, given e = exp(-x*x),
+/// xinv = 1/x and xinv2 = 1/(x*x).
+SIMD_INLINE SimdDouble ewErfc(const SimdDouble &x, const SimdDouble &e,
+			      const SimdDouble &xinv, const SimdDouble &xinv2,
+			      int bErf)
+{
+	SimdDouble res(bErf ? -1.0 : 0.0);
+	auto m1 = x < 0.84375;
+	auto m2 = x < 1.25 && !m1;
+	auto m3 = x < (bErf ? 6.0 : 28.0) && !(x < 1.25);
+	if (any_of(m1)) {
+		SimdDouble z = x*x;
+		SimdDouble r = pp0+z*(pp1+z*(pp2+z*(pp3+z*pp4)));
+		SimdDouble s = 1.0+z*(qq1+z*(qq2+z*(qq3+z*(qq4+z*qq5))));
+		SimdDouble y = r/s;
+		if (bErf) res = select(m1, -(x+x*y), res);
+		else res = select(m1, select(x < 0.25, 1.0-(x+x*y),
+					     0.5-(x*y+(x-0.5))), res);
+	}
+	if (any_of(m2)) {
+		SimdDouble s = x-1.0;
+		SimdDouble P = pa0+s*(pa1+s*(pa2+s*(pa3+s*(pa4+s*(pa5+s*pa6)))));
+		SimdDouble Q = 1.0+s*(qa1+s*(qa2+s*(qa3+s*(qa4+s*(qa5+s*qa6)))));
+		if (bErf) res = select(m2, -(erx+P/Q), res);
+		else res = select(m2, (1.0-erx)-P/Q, res);
+	}
+	if (any_of(m3)) {
+		SimdDouble RS = ewErfcRS(x, xinv2, bErf ? 2.8571434020996094
+					 : 2.8571414947509766);
+		SimdDouble tail = e*ewExp(RS-0.5625)*xinv;
+		res = select(m3, bErf ? tail-1.0 : tail, res);
+	}
+	return res;
+}
+}
+
+/// @brief The g_n(r) of the real-space sum by the closed form; bInHole
+/// images subtract the Newtonian part (-erf instead of erfc).
+static inline void ewaldGClosed(const SimdDouble &r2, int bInHole, double alpha,
+				double alpha2, double ka, SimdDouble g[6])
+{
+	SimdDouble sq,dir,dir2,x,z,a,e;
+	double alphan;
+	sq = sqrt(r2);
+	dir = 1/sq;
+	dir2 = dir*dir;
+	x = alpha*sq;
+	// exp(-x*x) with x*x split exactly: z is x with the low 32 bits cleared
+	z = simdFromBits(simdAsBits(x) & SimdBits(0xffffffff00000000ull));
+	e = ewExp(-z*z, (z-x)*(z+x));
+	a = e*(ka*dir2);
+	g[0] = ewErfc(x, e, dir*(1/alpha), dir2*(1/alpha2), bInHole);
+	g[0] *= dir;
+	g[1] = g[0]*dir2 + a;
+	alphan = 2*alpha2;
+	g[2] = 3*g[1]*dir2 + alphan*a;
+	alphan *= 2*alpha2;
+	g[3] = 5*g[2]*dir2 + alphan*a;
+	alphan *= 2*alpha2;
+	g[4] = 7*g[3]*dir2 + alphan*a;
+	alphan *= 2*alpha2;
+	g[5] = 9*g[4]*dir2 + alphan*a;
+}
+#else
+/// @brief The g_n(r) of the real-space sum by the closed form; bInHole
+/// images subtract the Newtonian part (-erf instead of erfc).
+static inline void ewaldGClosed(double r2, int bInHole, double alpha,
+				double alpha2, double ka, double g[6])
+{
+	double dir,dir2,a;
+	double alphan;
+	dir = 1/sqrt(r2);
+	dir2 = dir*dir;
+	a = exp(-r2*alpha2);
+	a *= ka*dir2;
+	if (bInHole) g[0] = -erf(alpha/dir);
+	else g[0] = erfc(alpha/dir);
+	g[0] *= dir;
+	g[1] = g[0]*dir2 + a;
+	alphan = 2*alpha2;
+	g[2] = 3*g[1]*dir2 + alphan*a;
+	alphan *= 2*alpha2;
+	g[3] = 5*g[2]*dir2 + alphan*a;
+	alphan *= 2*alpha2;
+	g[4] = 7*g[3]*dir2 + alphan*a;
+	alphan *= 2*alpha2;
+	g[5] = 9*g[4]*dir2 + alphan*a;
+}
+#endif
+
+/// @brief The g_n(r) for small r, series expanded about the origin to
+/// avoid errors caused by cancellation of large terms.
+static inline void ewaldGSeries(SimdDouble r2, double alpha2, double ka,
+				SimdDouble g[6])
+{
+	double alphan = ka;
+	r2 *= alpha2;
+	g[0] = alphan*((1.0/3.0)*r2 - 1.0);
+	alphan *= 2*alpha2;
+	g[1] = alphan*((1.0/5.0)*r2 - (1.0/3.0));
+	alphan *= 2*alpha2;
+	g[2] = alphan*((1.0/7.0)*r2 - (1.0/5.0));
+	alphan *= 2*alpha2;
+	g[3] = alphan*((1.0/9.0)*r2 - (1.0/7.0));
+	alphan *= 2*alpha2;
+	g[4] = alphan*((1.0/11.0)*r2 - (1.0/9.0));
+	alphan *= 2*alpha2;
+	g[5] = alphan*((1.0/13.0)*r2 - (1.0/11.0));
+}
+
+/*
+ ** The active particles of the bucket are summed simdDoubleWidth at a time,
+ ** one per SimdDouble lane; the list is padded with the last active
+ ** particle, whose extra results are discarded.  Each lane takes the steps
+ ** of the scalar sum: an image beyond the cut-off and outside the hole
+ ** adds nothing, and the series replaces the closed form at small r.
+ */
 void TreePiece::BucketEwald(GenericTreeNode *req, int nReps,double fEwCut)
 {
 #ifndef BENCHMARK_NO_WORK
@@ -76,23 +364,24 @@ void TreePiece::BucketEwald(GenericTreeNode *req, int nReps,double fEwCut)
 #ifdef HEXADECAPOLE
         MOMC mom = dm->momcRoot;
 	MultipoleMoments momQuad = root->moments;
-	double xx,xxx,xxy,xxz,yy,yyy,yyz,xyy,zz,zzz,xzz,yzz,xy,xyz,xz,yz;
-	double Q4mirx,Q4miry,Q4mirz,Q4mir,Q4x,Q4y,Q4z;
+	SimdDouble xx,xxx,xxy,xxz,yy,yyy,yyz,xyy,zz,zzz,xzz,yzz,xy,xyz,xz,yz;
+	SimdDouble Q4mirx,Q4miry,Q4mirz,Q4mir,Q4x,Q4y,Q4z;
 	double Q4xx,Q4xy,Q4xz,Q4yy,Q4yz,Q4zz,Q4,Q3x,Q3y,Q3z;
-	double Q3mirx,Q3miry,Q3mirz,Q3mir;
+	SimdDouble Q3mirx,Q3miry,Q3mirz,Q3mir;
 	const double onethird = 1.0/3.0;
 #else
 	MultipoleMoments mom = root->moments;
+	MultipoleMoments &momQuad = mom;
 #endif
 	double Q2;
-	double L,fEwCut2,fInner2,alpha,alpha2,alphan,k1,ka;
-	double fPot,ax,ay,az;
-	double dx,dy,dz,x,y,z,r2,dir,dir2,a;
-	double Q2mirx,Q2miry,Q2mirz,Q2mir,Qta;
-	double g0,g1,g2,g3,g4,g5;
-	double hdotx,s,c;
-	int i,j,n,ix,iy,iz,nEwReps,bInHole,bInHolex,bInHolexy;
-	int nLoop = 0;
+	double L,fEwCut2,fInner2,alpha,alpha2,k1,ka;
+	SimdDouble fPot,ax,ay,az;
+	SimdDouble dx,dy,dz,x,y,z,r2;
+	SimdDouble Q2mirx,Q2miry,Q2mirz,Q2mir,Qta;
+	SimdDouble g[6],gs[6],dPot,dax,day,daz;
+	SimdDouble s,c,cxy,sxy;
+	int i,j,l,n,nAct,ix,iy,iz,nEwReps,bInHole,bInHolex,bInHolexy;
+	double lane[4][simdDoubleWidth];
 
 	/*
 	 ** Set up traces of the complete multipole moments.
@@ -113,6 +402,12 @@ void TreePiece::BucketEwald(GenericTreeNode *req, int nReps,double fEwCut)
 
 	n = req->lastParticle - req->firstParticle + 1;
 	p = &myParticles[req->firstParticle];
+	std::vector<GravityParticle *> act(n + simdDoubleWidth - 1);
+	nAct = 0;
+	for(j=0;j<n;++j)
+		if (p[j].rung >= gravActiveRung) act[nAct++] = &p[j];
+	if (nAct == 0) return;
+	for(j=nAct;j%simdDoubleWidth != 0;++j) act[j] = act[nAct-1];
 	nEwReps = (int) ceil(fEwCut);
 	L = fPeriod.x;
 	fEwCut2 = fEwCut*fEwCut*L*L;
@@ -122,25 +417,31 @@ void TreePiece::BucketEwald(GenericTreeNode *req, int nReps,double fEwCut)
 	alpha2 = alpha*alpha;
 	k1 = M_PI/(alpha2*L*L*L);
 	ka = 2.0*alpha/sqrt(M_PI);
-	for(j=0;j<n;++j) {
-                if (p[j].rung < activeRung) continue;
-#ifdef HEXADECAPOLE
+	/*
+	 ** exp(i h.x) of the h-loop is the product of the per-axis factors
+	 ** exp(i hx 2pi/L dx) etc., hx = -hReps..hReps, set up per particle.
+	 */
+	std::vector<EWT> &ewt = dm->ewt;
+	const int hReps = (int) ceil(dm->dEwhCut);
+	const int nh = 2*hReps + 1;
+	std::vector<SimdDouble> phase(6*nh);
+	SimdDouble *cosx = &phase[hReps], *sinx = cosx + nh;
+	SimdDouble *cosy = sinx + nh, *siny = cosy + nh;
+	SimdDouble *cosz = siny + nh, *sinz = cosz + nh;
+	const double k0 = 2*M_PI/L;
+	for(j=0;j<nAct;j+=simdDoubleWidth) {
 		fPot = momQuad.totalMass*k1;
-#else
-		fPot = mom.totalMass*k1;
-#endif
 		ax = 0.0;
 		ay = 0.0;
 		az = 0.0;
-#ifdef HEXADECAPOLE
-		dx = p[j].position.x - momQuad.cm.x;
-		dy = p[j].position.y - momQuad.cm.y;
-		dz = p[j].position.z - momQuad.cm.z;
-#else
-		dx = p[j].position.x - mom.cm.x;
-		dy = p[j].position.y - mom.cm.y;
-		dz = p[j].position.z - mom.cm.z;
-#endif
+		for(l=0;l<simdDoubleWidth;++l) {
+			lane[0][l] = act[j+l]->position.x - momQuad.cm.x;
+			lane[1][l] = act[j+l]->position.y - momQuad.cm.y;
+			lane[2][l] = act[j+l]->position.z - momQuad.cm.z;
+		}
+		dx = simdLoadU(lane[0]);
+		dy = simdLoadU(lane[1]);
+		dz = simdLoadU(lane[2]);
 		for (ix=-nEwReps;ix<=nEwReps;++ix) {
 			bInHolex = (ix >= -nReps && ix <= nReps);
 			x = dx + ix*L;
@@ -161,45 +462,20 @@ void TreePiece::BucketEwald(GenericTreeNode *req, int nReps,double fEwCut)
 					 */
 					z = dz + iz*L;
 					r2 = x*x + y*y + z*z;
-					if (r2 > fEwCut2 && !bInHole) continue;
-					if (r2 < fInner2) {
-						/*
-						 * For small r, series expand about
-						 * the origin to avoid errors caused
-						 * by cancellation of large terms.
-						 */
-						alphan = ka;
-						r2 *= alpha2;
-						g0 = alphan*((1.0/3.0)*r2 - 1.0);
-						alphan *= 2*alpha2;
-						g1 = alphan*((1.0/5.0)*r2 - (1.0/3.0));
-						alphan *= 2*alpha2;
-						g2 = alphan*((1.0/7.0)*r2 - (1.0/5.0));
-						alphan *= 2*alpha2;
-						g3 = alphan*((1.0/9.0)*r2 - (1.0/7.0));
-						alphan *= 2*alpha2;
-						g4 = alphan*((1.0/11.0)*r2 - (1.0/9.0));
-						alphan *= 2*alpha2;
-						g5 = alphan*((1.0/13.0)*r2 - (1.0/11.0));
-						}
+					auto bOut = r2 > fEwCut2;
+					if (!bInHole && all_of(bOut)) continue;
+					auto bSeries = r2 < fInner2;
+					if (none_of(bSeries))
+						ewaldGClosed(r2, bInHole, alpha, alpha2, ka, g);
+					else if (all_of(bSeries))
+						ewaldGSeries(r2, alpha2, ka, g);
 					else {
-					    dir = 1/sqrt(r2);
-					    dir2 = dir*dir;
-					    a = exp(-r2*alpha2);
-					    a *= ka*dir2;
-					    if (bInHole) g0 = -erf(alpha/dir);
-					    else g0 = erfc(alpha/dir);
-					    g0 *= dir;
-					    g1 = g0*dir2 + a;
-					    alphan = 2*alpha2;
-					    g2 = 3*g1*dir2 + alphan*a;
-					    alphan *= 2*alpha2;
-					    g3 = 5*g2*dir2 + alphan*a;
-					    alphan *= 2*alpha2;
-						g4 = 7*g3*dir2 + alphan*a;
-					    alphan *= 2*alpha2;
-					    g5 = 9*g4*dir2 + alphan*a;
-					    }
+						// series lanes get a finite closed form, then replaced
+						ewaldGClosed(select(bSeries, SimdDouble(fInner2), r2),
+							     bInHole, alpha, alpha2, ka, g);
+						ewaldGSeries(r2, alpha2, ka, gs);
+						for(i=0;i<6;++i) g[i] = select(bSeries, gs[i], g[i]);
+					}
 #ifdef HEXADECAPOLE
 					xx = 0.5*x*x;
 					xxx = onethird*xx*x;
@@ -235,23 +511,32 @@ void TreePiece::BucketEwald(GenericTreeNode *req, int nReps,double fEwCut)
 					Q2mir = 0.5*(Q2mirx*x + Q2miry*y + Q2mirz*z) - (Q3x*x + Q3y*y + Q3z*z) + Q4;
 					Q3mir = onethird*(Q3mirx*x + Q3miry*y + Q3mirz*z) - 0.5*(Q4x*x + Q4y*y + Q4z*z);
 					Q4mir = 0.25*(Q4mirx*x + Q4miry*y + Q4mirz*z);
-					Qta = g1*mom.m - g2*Q2 + g3*Q2mir + g4*Q3mir + g5*Q4mir;
-					fPot -= g0*mom.m - g1*Q2 + g2*Q2mir + g3*Q3mir + g4*Q4mir;
-					ax += g2*(Q2mirx - Q3x) + g3*(Q3mirx - Q4x) + g4*Q4mirx - x*Qta;
-					ay += g2*(Q2miry - Q3y) + g3*(Q3miry - Q4y) + g4*Q4miry - y*Qta;
-					az += g2*(Q2mirz - Q3z) + g3*(Q3mirz - Q4z) + g4*Q4mirz - z*Qta;
+					Qta = g[1]*mom.m - g[2]*Q2 + g[3]*Q2mir + g[4]*Q3mir + g[5]*Q4mir;
+					dPot = g[0]*mom.m - g[1]*Q2 + g[2]*Q2mir + g[3]*Q3mir + g[4]*Q4mir;
+					dax = g[2]*(Q2mirx - Q3x) + g[3]*(Q3mirx - Q4x) + g[4]*Q4mirx - x*Qta;
+					day = g[2]*(Q2miry - Q3y) + g[3]*(Q3miry - Q4y) + g[4]*Q4miry - y*Qta;
+					daz = g[2]*(Q2mirz - Q3z) + g[3]*(Q3mirz - Q4z) + g[4]*Q4mirz - z*Qta;
 #else
 					Q2mirx = mom.xx*x + mom.xy*y + mom.xz*z;
 					Q2miry = mom.xy*x + mom.yy*y + mom.yz*z;
 					Q2mirz = mom.xz*x + mom.yz*y + mom.zz*z;
 					Q2mir = 0.5*(Q2mirx*x + Q2miry*y + Q2mirz*z);
-					Qta = g1*mom.totalMass - g2*Q2 + g3*Q2mir;
-					fPot -= g0*mom.totalMass - g1*Q2 + g2*Q2mir;
-					ax += g2*(Q2mirx) - x*Qta;
-					ay += g2*(Q2miry) - y*Qta;
-					az += g2*(Q2mirz) - z*Qta;
+					Qta = g[1]*mom.totalMass - g[2]*Q2 + g[3]*Q2mir;
+					dPot = g[0]*mom.totalMass - g[1]*Q2 + g[2]*Q2mir;
+					dax = g[2]*(Q2mirx) - x*Qta;
+					day = g[2]*(Q2miry) - y*Qta;
+					daz = g[2]*(Q2mirz) - z*Qta;
 #endif
-					++nLoop;
+					if (!bInHole && any_of(bOut)) {
+						dPot = select(bOut, SimdDouble(0.0), dPot);
+						dax = select(bOut, SimdDouble(0.0), dax);
+						day = select(bOut, SimdDouble(0.0), day);
+						daz = select(bOut, SimdDouble(0.0), daz);
+					}
+					fPot -= dPot;
+					ax += dax;
+					ay += day;
+					az += daz;
 					}
 				}
 			}
@@ -262,20 +547,30 @@ void TreePiece::BucketEwald(GenericTreeNode *req, int nReps,double fEwCut)
 		 **		Total        = (22,36)
 		 **					 = 58
 		 */
-                std::vector<EWT> &ewt = dm->ewt;
-                for (i=0;i<ewt.size();++i) {
-			hdotx = ewt[i].hx*dx + ewt[i].hy*dy + ewt[i].hz*dz;
-			c = cos(hdotx);
-			s = sin(hdotx);
+		ewaldPhases(k0*dx, hReps, cosx, sinx);
+		ewaldPhases(k0*dy, hReps, cosy, siny);
+		ewaldPhases(k0*dz, hReps, cosz, sinz);
+                for (i=0;i<(int)ewt.size();++i) {
+			const int hx = ewt[i].ihx, hy = ewt[i].ihy, hz = ewt[i].ihz;
+			cxy = cosx[hx]*cosy[hy] - sinx[hx]*siny[hy];
+			sxy = sinx[hx]*cosy[hy] + cosx[hx]*siny[hy];
+			c = cxy*cosz[hz] - sxy*sinz[hz];
+			s = sxy*cosz[hz] + cxy*sinz[hz];
 			fPot += ewt[i].hCfac*c + ewt[i].hSfac*s;
 			ax += ewt[i].hx*(ewt[i].hCfac*s - ewt[i].hSfac*c);
 			ay += ewt[i].hy*(ewt[i].hCfac*s - ewt[i].hSfac*c);
 			az += ewt[i].hz*(ewt[i].hCfac*s - ewt[i].hSfac*c);
 			}
-		p[j].potential += fPot;
-		p[j].treeAcceleration.x += ax;
-		p[j].treeAcceleration.y += ay;
-		p[j].treeAcceleration.z += az;
+		simdStoreU(fPot, lane[0]);
+		simdStoreU(ax, lane[1]);
+		simdStoreU(ay, lane[2]);
+		simdStoreU(az, lane[3]);
+		for(l=0;l<simdDoubleWidth && j+l<nAct;++l) {
+			act[j+l]->potential += lane[0][l];
+			act[j+l]->treeAcceleration.x += lane[1][l];
+			act[j+l]->treeAcceleration.y += lane[2][l];
+			act[j+l]->treeAcceleration.z += lane[3][l];
+		}
 	    }
 	return;
 #endif
@@ -358,6 +653,9 @@ void DataManager::EwaldInit()
                                 ewtTmp.hz = 2*M_PI/L*hz;
                                 ewtTmp.hCfac = mfacc;
                                 ewtTmp.hSfac = mfacs;
+                                ewtTmp.ihx = hx;
+                                ewtTmp.ihy = hy;
+                                ewtTmp.ihz = hz;
                                 ewt.push_back(ewtTmp);
 				}
 			}

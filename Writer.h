@@ -6,6 +6,7 @@
 #define _WRITER_H_
 
 #include <vector>
+#include <map>
 #include "ParallelGravity.decl.h"
 
 /// @brief Per-processor element of the Writer charm group.
@@ -30,25 +31,47 @@ private:
     int nSetupWriteStage;
     int64_t nStartWrite;	// Particle number at which this element starts
 				// to write file.
+    /// The offset scan (setupWrite()) of this output has finished, so
+    /// nStartWrite is final; cleared when this element has written.
+    bool bStartWriteReady;
     /// used to determine which coordinate we are outputting, while printing
     /// accelerations in ASCII format
     int cnt;
     /// used to determine if the x, y, z coordinates should be printed
     /// together while outputting accelerations in ASCII format
     int packed;
+    /// A block of a tipsy array file that this PE writes
+    /// (outputBinaryBlocks()): its bytes as they arrive.
+    struct ArrayBlock {
+        std::vector<char> data;
+        size_t nFilled = 0;
+    };
+    std::map<int64_t, ArrayBlock> mArrayBlocks;
+    /// Blocks of the current array file this PE writes; -1 until its
+    /// outputBinaryBlocks() has run.
+    int nArrayBlocksOwned;
+    int nArrayBlocksWritten;
+    CkCallback cbArrayBlocks;
+    void arrayBlocksCheckDone();
 public:
     Writer() {
         nStartWrite = -1;
         nSetupWriteStage = -1;
+        bStartWriteReady = false;
         packed=0;			/* output accelerations in x,y,z
 					   packed format */
         cnt=0;			/* Counter over x,y,z when not packed */
+        nArrayBlocksOwned = -1;
+        nArrayBlocksWritten = 0;
     }
     Writer(CkMigrateMessage *m) : CBase_Writer(m) {
         nStartWrite = -1;
         nSetupWriteStage = -1;
+        bStartWriteReady = false;
         packed=0;
         cnt=0;
+        nArrayBlocksOwned = -1;
+        nArrayBlocksWritten = 0;
     }
     void pup(PUP::er &p){
         CBase_Writer::pup(p);
@@ -56,7 +79,7 @@ public:
     
     void init(const CkCallback& cb);
     void receive(std::vector<GravityParticle> vPart, std::vector<extraSPHData>,
-                 std::vector<extraStarData>);
+                 std::vector<extraStarData>, std::vector<double> vInterMass);
     void clear(int64_t nTotal, int64_t nSPH, int64_t nDark, int64_t nStar,
                const CkCallback& cb);
     void reOrder(const CkCallback &cb);
@@ -116,6 +139,13 @@ public:
                           int nPart, int iIndex, const CkCallback& cb);
     void minmaxNCOut(OutputParams& params, const CkCallback& cb);
     void outputBinary(Ck::IO::Session session, OutputParams& params);
+    void outputBinaryBlocks(OutputParams& params, int64_t nFileBytes,
+                            int iRotate, const CkCallback& cb);
+    void receiveArrayBlock(int64_t iBlock, int64_t nBlockBytes,
+                           int64_t iInBlock, int nPiece, const char *piece,
+                           const std::string &fileName);
+    bool packBinary(OutputParams& params, char *&buf, size_t &nBytes,
+                    size_t &iOffset);
     void outputBinaryStart(OutputParams& params, int64_t nStart,
                            const CkCallback& cb);
     void writeTipsy(Tipsy::TipsyWriter& w,

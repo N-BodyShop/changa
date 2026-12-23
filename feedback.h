@@ -96,9 +96,10 @@ class Fdbk_Shallow {
 class Fdbk : public Fdbk_Shallow {
 private:
     Fdbk& operator=(const Fdbk& fb); /* private to prevent use */
-    void CalcWindFeedback(SFEvent *sfEvent, double dTime, 
-                          double dDelta, FBEffects *fbEffects) const;
+    void CalcWindFeedback(SFEvent *sfEvent, double dMinMass, double dMaxMass,
+                          double dMTot, FBEffects *fbEffects) const;
     void CalcUVFeedback(SFEvent *sfEvent, double dTime, double dDelta,
+                        double dMStarMin, double dMStarMax,
                         FBEffects *fbEffects) const;
 #ifdef COOLING_MOLECULARH
     double CalcLWFeedback(SFEvent *sfEvent, double dTime, double dDelta, LWDATA *LWData) const;

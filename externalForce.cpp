@@ -51,7 +51,26 @@ void ExternalForce::AddParams(PRM prm)
     bLogarithmicHalo = 0;
     prmAddParam(prm,"bLogarithmicHalo",paramBool,&bLogarithmicHalo,
                 sizeof(int), "logarithmichalo","<Type of halo is logarithmic> = 0");
-     
+    bPowerLawPotential = 0;
+    prmAddParam(prm,"bPowerLawPotential",paramBool,&bPowerLawPotential,
+                sizeof(int), "powerlaw","<enable/disable the external power-law potential> = 0");
+    dPowerLawPotentialBeta = -0.5;
+    prmAddParam(prm,"dPowerLawPotentialBeta",paramDouble,&dPowerLawPotentialBeta,
+                sizeof(double), "powerlawBeta",
+                "<circular-speed logarithmic slope (-0.5 Kepler, 0 flat, 1 solid)> = -0.5");
+    dPowerLawPotentialSoftening = 0.0;
+    prmAddParam(prm,"dPowerLawPotentialSoftening",paramDouble,
+                &dPowerLawPotentialSoftening,sizeof(double),
+                "powerlawSoft","<power-law radius softening> = 0");
+    iPowerLawPotentialGeometry = 2;
+    prmAddParam(prm,"iPowerLawPotentialGeometry",paramInt,
+                &iPowerLawPotentialGeometry,sizeof(int),
+                "powerlawGeometry","<power-law geometry (2 cylindrical, 3 spherical)> = 2");
+    iPowerLawPotentialForm = 0;
+    prmAddParam(prm,"iPowerLawPotentialForm",paramInt,&iPowerLawPotentialForm,
+                sizeof(int), "powerlawForm",
+                "<external force law (0 power law, 1 bounded Kepler)> = 0");
+
     bDoGasDrag = 0;
     prmAddParam(prm, "bDoGasDrag", paramBool, &bDoGasDrag,
         sizeof(int), "bDoGasDrag", "<Apply external gas drag force to planetesimals> = 0");
@@ -87,11 +106,21 @@ void ExternalForce::AddParams(PRM prm)
 void ExternalForce::CheckParams(PRM prm, struct parameters &param)
 {
     // Enable external force if any of the flags are set
-    if (bBodyForce || bPatch || bCentralBody || param.bDoExternalGravity)
-        param.bDoExternalForce = 1; 
+    if (bBodyForce || bPatch || bCentralBody || bPowerLawPotential
+        || param.bDoExternalGravity)
+        param.bDoExternalForce = 1;
     // Gas drag requires central point mass
     if (bDoGasDrag && !bCentralBody)
         CkAbort("bDoGasDrag requires bCentralBody to be set\n");
+    if (bPowerLawPotential) {
+        if (iPowerLawPotentialForm != 0 && iPowerLawPotentialForm != 1)
+            CkAbort("iPowerLawPotentialForm must be 0 (power law) or 1 (bounded Kepler)\n");
+        if (iPowerLawPotentialGeometry != 2 && iPowerLawPotentialGeometry != 3)
+            CkAbort("iPowerLawPotentialGeometry must be 2 or 3\n");
+        if (iPowerLawPotentialForm == 1 &&
+            (dPowerLawPotentialBeta != -0.5 || dPowerLawPotentialSoftening != 0.0))
+            CkAbort("the bounded Kepler force requires beta=-0.5 and softening=0\n");
+        }
     }
 
 /*
@@ -332,6 +361,68 @@ Vector3D<double> ExternalForce::applyGravPotential(GravityParticle *p, int bKepS
         double idt2 = (v0*v0)/(r*r + core*core);
         if(idt2 > p->dtGrav)
             p->dtGrav = idt2;
+        }
+    if(bPowerLawPotential && iPowerLawPotentialForm == 0) {
+        // v_c = R^beta: a = -R^(2 beta - 2) R over the first nDim axes,
+        // potential (R^(2 beta) - 1)/(2 beta), or ln R for beta = 0.
+        int nDim = (iPowerLawPotentialGeometry == 3 ? 3 : 2);
+        double beta = dPowerLawPotentialBeta;
+        double r2 = 0.0;
+        for (int j = 0; j < nDim; ++j) r2 += p->position[j]*p->position[j];
+        double soft2 = r2 + dPowerLawPotentialSoftening*dPowerLawPotentialSoftening;
+        if (soft2 == 0.0) {
+            CkAssert(beta > 0.5);
+            p->potential -= 1.0/(2.0*beta);
+            }
+        else {
+            double logU = 0.5*log(soft2);
+            double accelFac = exp((2.0*beta - 2.0)*logU);
+            for (int j = 0; j < nDim; ++j)
+                p->treeAcceleration[j] -= accelFac*p->position[j];
+            if(accelFac > p->dtGrav)
+                p->dtGrav = accelFac;
+            if (beta == 0.0)
+                p->potential += logU;
+            else
+                p->potential += expm1(2.0*beta*logU)/(2.0*beta);
+            }
+        }
+    if(bPowerLawPotential && iPowerLawPotentialForm == 1) {
+        // Kepler, bounded at both ends: exactly -1/R^2 across the disc, a
+        // repulsive core inside it and a steepening pull outside it, so the
+        // force stays finite everywhere and orbits are confined to a radial
+        // band.  The cold Keplerian-ring force of Hopkins (2015) and Groth
+        // et al. (2023).
+        const double dInner = 0.35;
+        const double dOuter = 2.1;
+        const double dOuterWidth = 0.1;
+        double r2 = p->position.x*p->position.x + p->position.y*p->position.y;
+        CkAssert(r2 > 0.0);
+        double r = sqrt(r2);
+        double coefficient = 1.0;
+        double phi = -1.0/r;
+
+        if (r <= dInner) {
+            coefficient = (r/dInner)*(r/dInner) - (dInner - r)/dInner;
+            double raw = r/(dInner*dInner) + 1.0/r + log(r)/dInner;
+            double matchRaw = (2.0 + log(dInner))/dInner;
+            phi = raw - 1.0/dInner - matchRaw;
+            }
+        else if (r >= dOuter) {
+            coefficient = 1.0 + (r - dOuter)/dOuterWidth;
+            double oneMinusRatio = 1.0 - dOuter/dOuterWidth;
+            double raw = -oneMinusRatio/r + log(r)/dOuterWidth;
+            double matchRaw = -oneMinusRatio/dOuter + log(dOuter)/dOuterWidth;
+            phi = raw - 1.0/dOuter - matchRaw;
+            }
+
+        double accelFac = -coefficient/(r2*r);
+        p->treeAcceleration.x += accelFac*p->position.x;
+        p->treeAcceleration.y += accelFac*p->position.y;
+        p->potential += phi;
+        // Omega^2 = |a|/R = coefficient/R^3
+        if(fabs(accelFac) > p->dtGrav)
+            p->dtGrav = fabs(accelFac);
         }
     return pFrameAcc;
     }

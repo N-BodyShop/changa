@@ -17,8 +17,13 @@ class IntraNodeLBManager : public CBase_IntraNodeLBManager {
  
   void registerTP();
   void finishedTPWork();
+  void smoothPieceBegin();
+  void smoothPieceDone();
+  void sweepBegin(int iGen);
+  void sweepDone();
 
   vector<int> getOtherIdlePes();
+  static bool myPeIdle();
 
  private:
   int total_tps_;

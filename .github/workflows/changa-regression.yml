@@ -1,0 +1,139 @@
+# Regression CI of ChaNGa: build once, then one job per test of ci/tests.tsv, each run
+# against its reference in ci/references. ci/regression.sh does the work (also locally and
+# for the GitLab mirror, .gitlab-ci.yml); the tests and their analysis are astropond's, at
+# the commit in ci/astropond.ref.
+name: ChaNGa-regression
+
+on:
+  push:
+    branches: [ChaNGa_SPACE]
+  pull_request:
+  workflow_dispatch:
+
+# Cancel an in-flight run when a newer commit lands on the same branch/PR
+# (one group per ref; PRs keyed by PR number). Saves CI minutes on rapid pushes.
+concurrency:
+  group: changa-regression-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CHANGA_CI_EXT: /home/runner/.changa_ci_ext   # charm++ + utility cache
+  # Charm++ 9 (the charm default branch since autumn 2026) builds only reconverse
+  # triplets, which have no charmrun; astropond launches ChaNGa through charmrun,
+  # so CI pins the last classic release.
+  CHARM_REF: v8.1.0
+  CHANGA_CHARM_SRC: /home/runner/.changa_ci_ext/charm/netlrts-linux-x86_64-smp
+  CHANGA_UTILITY_SRC: /home/runner/.changa_ci_ext/utility
+
+# bash with pipefail: the default shell has none, and "gate | tee" then passes
+# whatever the gate returned.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      ids: ${{ steps.ids.outputs.ids }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: ids
+        name: test list
+        run: echo "ids=$(ci/regression.sh ids)" >> "$GITHUB_OUTPUT"
+      - name: astropond
+        run: ci/regression.sh fetch
+      - name: Cache charm++ + utility
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CHANGA_CI_EXT }}
+          key: changa-ci-ext-charm-${{ env.CHARM_REF }}-smp-netlrts-${{ runner.os }}-v1
+      - name: charm++ + utility
+        run: |
+          mkdir -p "$CHANGA_CI_EXT"; cd "$CHANGA_CI_EXT"
+          [ -d charm ]   || git clone --depth 1 --branch "$CHARM_REF" https://github.com/charmplusplus/charm.git charm
+          [ -d utility ] || git clone https://github.com/N-bodyshop/utility utility
+          cd charm
+          [ -x netlrts-linux-x86_64-smp/bin/charmrun ] ||
+            ./build ChaNGa netlrts-linux-x86_64 smp --with-production --enable-error-checking -j4
+      - name: ChaNGa
+        run: ci/regression.sh build
+      # tar: an artifact does not keep the executable bits
+      - run: tar -czf astropond.tgz astropond
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build
+          path: astropond.tgz
+          retention-days: 1
+
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        id: ${{ fromJSON(needs.build.outputs.ids) }}
+    name: ${{ matrix.id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ID: ${{ matrix.id }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: build
+      - run: tar -xzf astropond.tgz
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.9"   # as astropond's own CI
+          cache: pip
+          cache-dependency-path: astropond/ci/requirements.txt
+      - run: pip install -r astropond/ci/requirements.txt
+      - id: run
+        name: run
+        run: |
+          t0=$(date +%s)
+          ci/regression.sh run "$ID"
+          echo "seconds=$(( $(date +%s) - t0 ))" >> "$GITHUB_OUTPUT"
+      - name: compare with the reference
+        run: |
+          result=pass
+          ci/regression.sh gate "$ID" 2>&1 | tee gate.log || result=fail
+          # one line per compared quantity: '<test>[regression] <key> vs baseline: max|d|=..
+          # rms=..', or '<key>: max|res|=.. L2=..'
+          metrics=$(grep -E '\[regression\]|max\|res\|=' gate.log | sed -E 's/^[^]]*\] +//; s/^ +//; s/\|/\\|/g' | paste -sd ';' | sed 's/;/<br>/g') || true
+          {
+            echo "| Test | Result | Run | Residual against the reference |"
+            echo "| --- | --- | --- | --- |"
+            echo "| $ID | $result | ${{ steps.run.outputs.seconds }} s | ${metrics:-n/a} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$result" = pass ]
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: figures-${{ matrix.id }}
+          path: astropond/test_cases/*/*CHANGA*/ci_*.png
+          retention-days: 7
+
+  report:
+    needs: [build, test]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: ci/regression.sh fetch
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.9"
+      - run: pip install numpy==1.26.4 matplotlib==3.8.3
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: figures-*
+          path: figures
+      - run: python astropond/setupfiles/make_pdf_report.py --root figures --out changa-regression.pdf
+      - uses: actions/upload-artifact@v7
+        with:
+          name: changa-regression-report
+          path: changa-regression.pdf

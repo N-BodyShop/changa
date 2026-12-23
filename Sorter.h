@@ -21,7 +21,7 @@ struct OctDecompNode {
   static int maxNumChildren;
   static int lgMaxNumChildren;
 
-  OctDecompNode() : children(NULL), nchildren(0), nparticles(0) 
+  OctDecompNode() : children(NULL), nchildren(0), nparticles(0), nweight(0)
   {
   }
 
@@ -31,11 +31,36 @@ struct OctDecompNode {
   int nchildren;
 
   int64_t nparticles;
+  /// work weight of the particles (bWorkDD)
+  int64_t nweight;
 
   void makeSubTree(int refineLevel, CkVec<OctDecompNode*> *active);
   int64_t buildCounts();
   void deleteBeneath();
   void combine(int thresh, vector<NodeKey> &finalKeys, vector<uint64_t> &counts);
+  /// Number of domains combine(thresh) makes below this node
+  int64_t countDomains(int64_t thresh) const {
+    if(nparticles < thresh || nchildren == 0) return 1;
+    int64_t n = 0;
+    for(int i = 0; i < nchildren; i++) n += children[i].countDomains(thresh);
+    return n;
+  }
+  /// Domain of a work-weighted decomposition (Sorter::isWorkDomain())
+  bool isWorkDomain(int64_t minSplit, int64_t maxCount, int64_t maxWeight) const {
+    return nparticles < minSplit
+        || (nparticles < maxCount && nweight < maxWeight);
+  }
+  /// Whether splitting this node would make a domain of fewer than
+  /// minPiece particles (and more than none)
+  bool hasSmallChild(int64_t minPiece) const {
+    for(int i = 0; i < nchildren; i++)
+      if(children[i].nparticles > 0 && children[i].nparticles < minPiece)
+        return true;
+    return false;
+  }
+  void combineWork(int64_t minSplit, int64_t maxCount, int64_t maxWeight,
+                   vector<NodeKey> &finalKeys, vector<uint64_t> &counts,
+                   vector<int64_t> &weights);
   void getLeafNodes(CkVec<OctDecompNode*> *activeNodes);
 };
 
@@ -70,6 +95,11 @@ class Sorter : public CBase_Sorter {
 	int numChares;
 	/// The indexes of the chares that are responsible for each segment of data.
 	std::vector<int> chareIDs;
+	/// Oct decomposition: the TreePiece of each domain of this decomposition
+	std::vector<int> octChareIDs;
+	/// Splitters and TreePieces of the domains of the last oct decomposition
+	std::vector<SFC::Key> octPrevSplitters;
+	std::vector<int> octPrevPieces;
 	/// A list of chare elements to which nothing is assigned
 	std::vector<int> availableChares;
 	// Total size of the keys allocated (allows a margin to increase)
@@ -109,6 +139,22 @@ class Sorter : public CBase_Sorter {
 
 	/// Variables to decide when to split or join a TreePiece in the Oct decomposition
 	int joinThreshold, splitThreshold;
+	/// Work-weighted Oct decomposition (bWorkDD).  A domain is a node
+	/// with fewer than workMinSplit particles, or with fewer than
+	/// workMaxCount particles and either less work than workJoin or a
+	/// split that would leave a domain of fewer than workMinSplit/2
+	/// particles (but some).  workJoin is workFactor times the share of
+	/// joinThreshold particles of the total work (workMaxCount =
+	/// 2*joinThreshold), or with dWorkDDCap workFactor*dWorkDDCap times
+	/// the work per PE (workMaxCount = joinThreshold, the count rule);
+	/// workFactor grows when there are too many domains.
+	bool octWeighted;
+	int nOctDD;
+	double workFactor;
+	int64_t workJoin, workMinSplit, workMaxCount;
+	/// Top rung of the big step being decomposed
+	int ddMaxRung;
+	std::vector<int64_t> binWeights;
 	/// Specify what is the level of refinement of nodes sent out
 	/// for histogramming in Oct decomposition.
 	int refineLevel;
@@ -142,7 +188,8 @@ class Sorter : public CBase_Sorter {
         CkVec<NodeKey> nodesOpened;
 
 	void adjustSplitters();
-	bool refineOctSplitting(int n, int64_t *count);
+	void assignOctDomains();
+	bool refineOctSplitting(int n, int64_t *count, int64_t *weight);
 	
 public:
 	
@@ -151,6 +198,11 @@ public:
           decompRoots = NULL;
           numDecompRoots = 0;
 	  joinThreshold = 0;
+	  octWeighted = false;
+	  nOctDD = 0;
+	  workFactor = 1.0;
+	  workJoin = workMinSplit = workMaxCount = 0;
+	  ddMaxRung = MAXRUNG;
 
           activeNodes = new CkVec<OctDecompNode*>;
           tmpActiveNodes = new CkVec<OctDecompNode*>;
@@ -164,6 +216,11 @@ public:
           decompRoots = NULL;
           numDecompRoots = 0;
 	  joinThreshold = 0;
+	  octWeighted = false;
+	  nOctDD = 0;
+	  workFactor = 1.0;
+	  workJoin = workMinSplit = workMaxCount = 0;
+	  ddMaxRung = MAXRUNG;
 
           chareIDs.resize(numTreePieces, 1);
           chareIDs[0] = 0;
@@ -180,7 +237,7 @@ public:
 	 tree building phase.
 	 The callback will receive a CkReductionMsg containing no data.
 	 */
-	void startSorting(const CkGroupID& dataManagerID, const double toler, const CkCallback& cb, bool decompose);
+	void startSorting(const CkGroupID& dataManagerID, const double toler, const CkCallback& cb, bool decompose, int maxRung);
 	void convertNodesToSplitters();
 	SFC::Key * convertNodesToSplittersRefine(int num, NodeKey* keys);
 	//void convertNodesToSplittersNoZeros(int num, NodeKey* nodeKeys, CkVec<int> &zero);

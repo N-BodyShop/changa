@@ -88,6 +88,50 @@ double Chabrier::returnimf(double mass) const
    return dIMF;
 }
 
+/// Integral of a*m^(b + q) over the masses in (l, h] and in [lo, hi]: one
+/// power-law segment of an IMF times m^q.
+static double powerLawIntegral(double a, double b, double q, double l,
+                               double h, double lo, double hi)
+{
+    l = fmax(l, lo);
+    h = fmin(h, hi);
+    if(h <= l)
+        return 0.0;
+    const double p = b + q + 1.0;
+    const double r = log1p((h - l)/l);   // log(h/l)
+    if(p == 0.0)
+        return a*r;
+    return a*pow(l, p)*expm1(p*r)/p;     // a*(h^p - l^p)/p, no cancellation
+    }
+
+double MillerScalo::IntMassPow(double q, double lo, double hi) const
+{
+    return powerLawIntegral(a1, b1, q, m1, m2, lo, hi)
+        + powerLawIntegral(a2, b2, q, m2, m3, lo, hi)
+        + powerLawIntegral(a3, b3, q, m3, mmax, lo, hi);
+    }
+
+double Kroupa93::IntMassPow(double q, double lo, double hi) const
+{
+    return powerLawIntegral(a1, b1, q, m1, m2, lo, hi)
+        + powerLawIntegral(a2, b2, q, m2, m3, lo, hi)
+        + powerLawIntegral(a3, b3, q, m3, mmax, lo, hi);
+    }
+
+double Kroupa01::IntMassPow(double q, double lo, double hi) const
+{
+    return powerLawIntegral(a1, b1, q, m1, m2, lo, hi)
+        + powerLawIntegral(a2, b2, q, m2, mmax, lo, hi);
+    }
+
+/// Closed form only above the log-normal part.
+double Chabrier::IntMassPow(double q, double lo, double hi) const
+{
+    if(lo < m2)
+        return -1.0;
+    return powerLawIntegral(a2, b2, q, m2, mmax, lo, hi);
+    }
+
 double imfIntM(const IMF *theimf, double logMass)
 {
     double mass = pow(10.0, logMass);

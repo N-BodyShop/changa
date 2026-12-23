@@ -333,6 +333,7 @@ void TreePiece::SetSink(double dSinkMassMin, const CkCallback &cb)
 void TreePiece::SinkStep(int iCurrSinkRung, int iKickRung,
                          const CkCallback &cb)
 {
+    clearRungBounds();  // sinks move to the sink rung
     for(unsigned int i = 1; i <= myNumParticles; ++i) {
 	GravityParticle *p = &myParticles[i];
         if(p->rung >= iKickRung && TYPETest(p, TYPE_SINK|TYPE_SINKING)) {
@@ -390,12 +391,12 @@ void Main::FormSinks(double dTime, double dDelta, int iKickRung)
 	/* Note: Only gas particles are combined into sinks */
 	    SinkFormTestSmoothParams pSFT(TYPE_GAS, iKickRung, param.sinks);
 	    double dfBall2OverSoft2 = 4.0*param.dhMinOverSoft*param.dhMinOverSoft;
-	    treeProxy.startSmooth(&pSFT, 1, param.nSmooth, dfBall2OverSoft2,
+	    treeProxy.startSmooth(prepareSmoothParams(&pSFT), 1, param.nSmooth, dfBall2OverSoft2,
 				  CkCallbackResumeThread());
 
 	    SinkFormSmoothParams pSF(TYPE_GAS, iKickRung, param.csm, dTime,
 				     param.sinks);
-	    treeProxy.startSmooth(&pSF, 1, param.nSmooth, dfBall2OverSoft2,
+	    treeProxy.startSmooth(prepareSmoothParams(&pSF), 1, param.nSmooth, dfBall2OverSoft2,
 				  CkCallbackResumeThread());
 	    
 	    addDelParticles();
@@ -620,7 +621,7 @@ void SinkFormSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth,
 		    
 		    r2 = nnList[i].fKey*ih2;  /* Calculate div a (un-normalized) */
 		    if (r2 < 4) {
-			rs1 = DKERNEL(r2);
+		        rs1 = DKERNEL(r2, kernel);
 			rs1 *= q1->mass;
 			dx = nnList[i].dx.x;
 			dy = nnList[i].dx.y;
@@ -656,7 +657,7 @@ void SinkFormSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth,
 		    
 		    r2 = nnList[i].fKey*ih2;  /* Calculate dv_i/dx_j (un-normalized) */
 		    if (r2 < 4) {
-			rs1 = DKERNEL(r2);
+			rs1 = DKERNEL(r2, kernel);
 			rs1 *= q1->mass;
 			dx = nnList[i].dx.x;
 			dy = nnList[i].dx.y;
@@ -892,13 +893,13 @@ void Main::doSinks(double dTime, double dDelta, int iKickRung)
 	    /* Smooth Bondi-Hoyle Accretion: radius set by nSmooth */
 	    BHDensitySmoothParams pBHDen(TYPE_GAS, iKickRung, param.csm,
 					 dTime, param.dDelta, param.sinks);
-	    treeProxy.startSmooth(&pBHDen, 1, param.nSmooth, dfBall2OverSoft2,
+	    treeProxy.startSmooth(prepareSmoothParams(&pBHDen), 1, param.nSmooth, dfBall2OverSoft2,
 				  CkCallbackResumeThread());
 	    BHAccreteSmoothParams pBHAcc(TYPE_GAS, iKickRung, param.csm,
 					 dTime, param.dDelta, param.sinks,
 					 param.dConstGamma,
                                          param.stfm->dMinGasMass);
-	    treeProxy.startReSmooth(&pBHAcc, CkCallbackResumeThread());
+	    treeProxy.startReSmooth(prepareSmoothParams(&pBHAcc), CkCallbackResumeThread());
 	    /* Search for BHs that need merging */
 	    CkReductionMsg *msgCnt;
 	    treeProxy.countType(TYPE_SINK,
@@ -909,38 +910,38 @@ void Main::doSinks(double dTime, double dDelta, int iKickRung)
                 if(verbosity)
                     CkPrintf("Distribute Deleted gas\n");
                 DistDeletedGasSmoothParams pDGas(TYPE_GAS, 0);
-                treeProxy.startReSmooth(&pDGas, CkCallbackResumeThread());
+                treeProxy.startReSmooth(prepareSmoothParams(&pDGas), CkCallbackResumeThread());
                 }
             
 	    if (nSink > 1) { /* no need to merge if there is only one! */
 		BHIdentifySmoothParams pBHID(TYPE_SINK, iKickRung, param.csm,
 					     dTime, param.sinks);
 		int nSmooth = nSink < 4 ? nSink : 4;
-		treeProxy.startSmooth(&pBHID, 1, nSmooth, dfBall2OverSoft2,
+		treeProxy.startSmooth(prepareSmoothParams(&pBHID), 1, nSmooth, dfBall2OverSoft2,
 					       CkCallbackResumeThread());
 		BHSinkMergeSmoothParams pBHM(TYPE_SINK, iKickRung, param.csm,
 					     dTime, param.sinks,
 					     param.dConstGamma);
-		treeProxy.startReSmooth(&pBHM, CkCallbackResumeThread());
+		treeProxy.startReSmooth(prepareSmoothParams(&pBHM), CkCallbackResumeThread());
 		}
 	    }
 	else {
 	    /* Fixed Radius Accretion: particle by particle (cf. Bate) */
 	    SinkAccreteTestSmoothParams pSinkTest(TYPE_GAS, iKickRung, dTime,
 						  param.sinks);
-	    treeProxy.startSmooth(&pSinkTest, 1, param.nSmooth,
+	    treeProxy.startSmooth(prepareSmoothParams(&pSinkTest), 1, param.nSmooth,
 				  dfBall2OverSoft2, CkCallbackResumeThread());
 	    
 #ifdef SINKINGAVERAGE
 	    msrActiveType(msr,TYPE_NEWSINKING, TYPE_SMOOTHACTIVE);
 	    msrSmooth(msr, dTime, SMX_SINKINGAVERAGE,0);
 	    SinkingAverageSmoothParams pSinkAvg(TYPE_GAS, iKickRung, sinks);
-	    treeProxy.startSmooth(&pSinkAvg, 1, param.nSmooth,
+	    treeProxy.startSmooth(prepareSmoothParams(&pSinkAvg), 1, param.nSmooth,
 				  dfBall2OverSoft2, CkCallbackResumeThread());
 #endif
 	    SinkAccreteSmoothParams pSinkAcc(TYPE_GAS, iKickRung, dTime,
 					     param.sinks);
-	    treeProxy.startSmooth(&pSinkAcc, 1, param.nSmooth,
+	    treeProxy.startSmooth(prepareSmoothParams(&pSinkAcc), 1, param.nSmooth,
 				  dfBall2OverSoft2, CkCallbackResumeThread());
 	    }
 	
@@ -1058,7 +1059,7 @@ void BHDensitySmoothParams::fcnSmooth(GravityParticle *p, int nSmooth,
 	for (i=0;i<nSmooth;++i) {
 	    double fDist2 = nnList[i].fKey;
 	    r2 = fDist2*ih2;
-	    rs = KERNEL(r2, nSmooth);
+	    rs = KERNEL(r2, kernel);
 	    q = nnList[i].p;
 	    q->curlv()[0] = q->mass;
 	    q->curlv()[1] = 0;
@@ -1138,7 +1139,7 @@ void BHDensitySmoothParams::fcnSmooth(GravityParticle *p, int nSmooth,
 		r2 = fDist2*ih2;
 		if(TYPETest(nnList[i].p,TYPE_DELETED)) continue;
 		    /* don't accrete a deleted particle!  JMB 10/1/08 */
-		rs = KERNEL(r2, nSmooth);
+		rs = KERNEL(r2, kernel);
 		fW = rs*nnList[i].p->mass;
 		double fBall = nnList[i].p->fBall;
 		if(!s.bBHAccreteAll && fDist2 > 0.25*fBall*fBall) continue; 
@@ -1439,7 +1440,7 @@ void BHAccreteSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth,
 		 && r2 > 0.25*(nnList[i].p->fBall)*(nnList[i].p->fBall))
 		  continue;
 	      /* has to be nearby! */
-	      rs = KERNEL(r2, nSmooth);
+	      rs = KERNEL(r2, kernel);
 
 	      if(s.bBHMindv == 1)
 		  weight = rs*pow(nnList[i].p->c()*nnList[i].p->c()
@@ -1558,7 +1559,7 @@ void BHAccreteSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth,
 
 	  for (i=0;i<nSmooth;++i) {
 	    r2 = nnList[i].fKey*ih2;
-	    rs = KERNEL(r2, nSmooth);
+	    rs = KERNEL(r2, kernel);
 	    fNorm_new += rs;
             rs *= fNorm;
 	  }
@@ -1572,7 +1573,7 @@ void BHAccreteSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth,
 
 	  for (i=0;i<nSmooth;++i) {
 	      r2 = nnList[i].fKey*ih2;
-	      rs = KERNEL(r2, nSmooth);
+	      rs = KERNEL(r2, kernel);
 
 	      fbweight = rs*fNorm_new;
 	      nnList[i].p->u() += fbweight*dE;
@@ -1911,7 +1912,7 @@ void SinkingAverageSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth,
 	    q = nnList[i].p;
 	    ih2 = 4.0/BALL2(p);
 	    r2 = nnList[i].fDist2*ih2;
-	    KERNEL(rs,r2);
+	    rs = KERNEL(r2, kernel);
 	    rs*= q->fMass;
 	    wt+=rs;
 	    for (j=0;j<3;j++) dv[j]+=rs*(q->v[j]-p->v[j]);

@@ -287,6 +287,8 @@ typedef struct {
 
 struct clDerivsDataStruct {
   STIFF *IntegratorContext;
+  STIFF *FloorIntegratorContext; /* reusable floor-chemistry workspace */
+  int bFixedRates; /* cache T/rho/radiation coefficients during floor stage */
   COOL *cl;
   double rho,ExternalHeating,E,ZMetal,dLymanWerner, columnL;
 /*  double Y_H, Y_He; */  /* will be needed -- also for temperature , Y_MetalIon, Y_eMetal */
@@ -309,58 +311,58 @@ void clInitConstants( COOL *cl, double dGMPerCcunit, double dComovingGmPerCcUnit
 void clInitUV(COOL *cl, int nTableColumns, int nTableRows, double *dTableData );
 void clInitRatesTable( COOL *cl, double TMin, double TMax, int nTable );
 void clReadMetalTable(COOL *cl, COOLPARAM clParam);
-void clRateMetalTable(COOL *cl, RATE *Rate, double T, double rho, double Y_H, double ZMetal); 
+CUDA_DH void clRateMetalTable(COOL *cl, RATE *Rate, double T, double rho, double Y_H, double ZMetal); 
 void clHHeTotal(COOL *cl, double ZMetal); 
 void CoolInitRatesTable( COOL *cl, COOLPARAM CoolParam);
 
 void clRatesTableError( COOL *cl );
 void clRatesRedshift( COOL *cl, double z, double dTime );
 double clHeatTotal ( COOL *cl, PERBARYON *Y, RATE *Rate, double rho, double ZMetal );
-void clRates( COOL *cl, RATE *Rate, double T, double rho, double ZMetal, double columnL, double  Rate_Phot_H2_stellar);
+CUDA_DH void clRates( COOL *cl, RATE *Rate, double T, double rho, double ZMetal, double columnL, double  Rate_Phot_H2_stellar);
 double clCoolTotal( COOL *cl, PERBARYON *Y, RATE *Rate, double rho, double ZMetal );
 COOL_ERGPERSPERGM  clTestCool ( COOL *cl, PERBARYON *Y, RATE *Rate, double rho );
 void clPrintCool( COOL *cl, PERBARYON *Y, RATE *Rate, double rho );
 void clPrintCoolFile( COOL *cl, PERBARYON *Y, RATE *Rate, double rho, double ZMetal, FILE *fp );
 
 void clAbunds( COOL *cl, PERBARYON *Y, RATE *Rate, double rho, double ZMetal);
-double clThermalEnergy( double Y_Total, double T );
-double clTemperature( double Y_Total, double E );
-double clSelfShield (double yH2, double h);
-double clDustShield (double yHI, double yH2, double z, double h);
-double clRateCollHI( double T );
-double clRateCollHeI( double T );
-double clRateCollHeII( double T );
-double clRateColl_e_H2( double T );
-double clRateColl_HI_H2( double T );
-double clRateColl_H2_H2( double T );
-double clRateColl_HII_H2(double T);
-double clRateColl_Hm_e(double T);
+CUDA_DH double clThermalEnergy( double Y_Total, double T );
+CUDA_DH double clTemperature( double Y_Total, double E );
+CUDA_DH double clSelfShield (double yH2, double h);
+CUDA_DH double clDustShield (double yHI, double yH2, double z, double h);
+CUDA_DH double clRateCollHI( double T );
+CUDA_DH double clRateCollHeI( double T );
+CUDA_DH double clRateCollHeII( double T );
+CUDA_DH double clRateColl_e_H2( double T );
+CUDA_DH double clRateColl_HI_H2( double T );
+CUDA_DH double clRateColl_H2_H2( double T );
+CUDA_DH double clRateColl_HII_H2(double T);
+CUDA_DH double clRateColl_Hm_e(double T);
 double clRateColl_HI_e(double T);
-double clRateColl_Hm_HII(double T);
-double clRateHI_e(double T);
-double clRateHI_Hm(double T);
-double clRateRadrHII( double T );
-double clRateRadrHeII( double T );
-double clRateDielHeII( double T );
-double clRateChtrHeII(double T);
-double clRateRadrHeIII( double T );
-double clCoolBrem1( double T );
-double clCoolBrem2( double T );
-double clCoolRadrHII( double T );
-double clCoolRadrHeII( double T );
-double clCoolRadrHeIII( double T );
-double clCoolLineHI( double T );
-double clCoolLineHeI( double T );
-double clCoolLineHeII( double T );
+CUDA_DH double clRateColl_Hm_HII(double T);
+CUDA_DH double clRateHI_e(double T);
+CUDA_DH double clRateHI_Hm(double T);
+CUDA_DH double clRateRadrHII( double T );
+CUDA_DH double clRateRadrHeII( double T );
+CUDA_DH double clRateDielHeII( double T );
+CUDA_DH double clRateChtrHeII(double T);
+CUDA_DH double clRateRadrHeIII( double T );
+CUDA_DH double clCoolBrem1( double T );
+CUDA_DH double clCoolBrem2( double T );
+CUDA_DH double clCoolRadrHII( double T );
+CUDA_DH double clCoolRadrHeII( double T );
+CUDA_DH double clCoolRadrHeIII( double T );
+CUDA_DH double clCoolLineHI( double T );
+CUDA_DH double clCoolLineHeI( double T );
+CUDA_DH double clCoolLineHeII( double T );
 double clCoolLineH2_table( double T );  
-double clCoolLineH2_HI( double T );
-double clCoolLineH2_H2( double T );
-double clCoolLineH2_He( double T );
-double clCoolLineH2_e( double T );
-double clCoolLineH2_HII( double T );
-double clCoolLowT( double T );
-double clRateDustFormH2(double z, double clump); 
-double clEdotInstant ( COOL *cl, PERBARYON *Y, RATE *Rate, double rho, 
+CUDA_DH double clCoolLineH2_HI( double T );
+CUDA_DH double clCoolLineH2_H2( double T );
+CUDA_DH double clCoolLineH2_He( double T );
+CUDA_DH double clCoolLineH2_e( double T );
+CUDA_DH double clCoolLineH2_HII( double T );
+CUDA_DH double clCoolLowT( double T );
+CUDA_DH double clRateDustFormH2(double z, double clump); 
+CUDA_DH double clEdotInstant ( COOL *cl, PERBARYON *Y, RATE *Rate, double rho, 
 		       double ZMetal, double *dEdotHeat, double *dEdotCool );
   void clIntegrateEnergy(COOL *cl, clDerivsData *clData, PERBARYON *Y, double *E, 
 		       double ExternalHeating, double rho, double ZMetal, double dt, double columnL, double dLymanWerner  );
@@ -368,7 +370,7 @@ double clEdotInstant ( COOL *cl, PERBARYON *Y, RATE *Rate, double rho,
 		       double ExternalHeating, double rho, double ZMetal,  double dt );
 
 
-void clDerivs(double x, const double *y, double *yheat,
+CUDA_DH void clDerivs(double x, const double *y, double *yheat,
 	      double *ycool, void *Data) ;
   
 void CoolAddParams( COOLPARAM *CoolParam, PRM );
@@ -400,9 +402,9 @@ double COOL_COOLING( COOL *cl_, COOLPARTICLE *cp_, double ECode_, double rhoCode
 double COOL_HEATING( COOL *cl_, COOLPARTICLE *cp_, double ECode_, double rhoCode_, double ZMetal_, double *posCode_, double columnL_ );
 #define COOL_HEATING( cl_, cp_, ECode_, rhoCode_, ZMetal_, posCode_, columnL_) (CoolCodeWorkToErgPerGmPerSec( cl_, CoolHeatingCode( cl_, cp_, ECode_, rhoCode_, ZMetal_, posCode_ , columnL_))) 
 
-void clSetAbundanceTotals(COOL *cl, double ZMetal, double *Y_H, double *Y_He, double *Y_eMAX);
-void CoolPARTICLEtoPERBARYON(COOL *cl_, PERBARYON *Y, COOLPARTICLE *cp, double ZMetal);
-void CoolPERBARYONtoPARTICLE(COOL *cl_, PERBARYON *Y, COOLPARTICLE *cp, double ZMetal);
+CUDA_DH void clSetAbundanceTotals(COOL *cl, double ZMetal, double *Y_H, double *Y_He, double *Y_eMAX);
+CUDA_DH void CoolPARTICLEtoPERBARYON(COOL *cl_, PERBARYON *Y, COOLPARTICLE *cp, double ZMetal);
+CUDA_DH void CoolPERBARYONtoPARTICLE(COOL *cl_, PERBARYON *Y, COOLPARTICLE *cp, double ZMetal);
 
 double CoolLymanWerner(double dAge);
 
@@ -482,5 +484,3 @@ void CoolTableRead( COOL *Cool, int nData, void *vData);
 #endif
 
 #endif
-
-

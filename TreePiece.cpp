@@ -12,6 +12,8 @@
 #include "ParallelGravity.h"
 #include "DataManager.h"
 #include "Reductions.h"
+#include <set>
+#include "MHDVariable.h"
 // jetley
 #include "MultistepLB.h"
 #include "MultistepLB_SFC.h"
@@ -40,10 +42,6 @@
 #error "Please recompile charm with --enable-lbuserdata"
 #endif
 
-#ifdef PUSH_GRAVITY
-#include "ckmulticast.h"
-#endif
-
 #ifdef CUDA
 #include "PEList.h"
 #endif
@@ -54,10 +52,6 @@ using namespace TreeStuff;
 using namespace TypeHandling;
 
 int TreeStuff::maxBucketSize;
-
-#ifdef PUSH_GRAVITY
-extern CkGroupID ckMulticastGrpId;
-#endif
 
 CkpvExtern(int, _lb_obj_index);
 
@@ -123,6 +117,72 @@ void TreePiece::velScale(double dScale, const CkCallback& cb)
     contribute(cb);
     }
 
+#if !defined(BIGKEYS) && !defined(PEANO)
+/// Spread the low 21 bits of x so that bit k lands on bit 3k.
+static inline SFC::Key spreadKeyBits(SFC::Key x) {
+    x &= 0x1fffffULL;
+    x = (x | x << 32) & 0x1f00000000ffffULL;
+    x = (x | x << 16) & 0x1f0000ff0000ffULL;
+    x = (x | x << 8) & 0x100f00f00f00f00fULL;
+    x = (x | x << 4) & 0x10c30c30c30c30c3ULL;
+    x = (x | x << 2) & 0x1249249249249249ULL;
+    return x;
+}
+
+/// The key of SFC::generateKey() (Morton order, 21 bits per axis), with the
+/// bits interleaved by shifts and masks instead of a loop over the bits.
+static inline SFC::Key particleKey(const Vector3D<float>& v,
+                                   const OrientedBox<float>& box) {
+    Vector3D<float> d = (v - box.lesser_corner)
+        / (box.greater_corner - box.lesser_corner);
+    unsigned int ix = (unsigned int)(d.x*(1<<21) - d.x);
+    unsigned int iy = (unsigned int)(d.y*(1<<21) - d.y);
+    unsigned int iz = (unsigned int)(d.z*(1<<21) - d.z);
+    return (spreadKeyBits(ix) << 2) | (spreadKeyBits(iy) << 1)
+        | spreadKeyBits(iz);
+}
+#else
+static inline SFC::Key particleKey(const Vector3D<cosmoType>& v,
+                                   const OrientedBox<float>& box) {
+    return generateKey(v, box);
+}
+#endif
+
+/// Sort myParticles[1..myNumParticles] by key.  Sorts (key, index) pairs
+/// and moves each particle out of place once: after a drift few are.  With
+/// distinct keys the order is the one sorting the particles gives; with
+/// equal keys the particles are sorted as such, so it stays that order.
+void TreePiece::sortParticlesByKey() {
+    const int n = myNumParticles;
+    std::vector<std::pair<SFC::Key, int> > ki(n);
+    for(int i = 0; i < n; ++i)
+        ki[i] = std::make_pair(myParticles[i+1].key, i+1);
+    std::sort(ki.begin(), ki.end());
+    for(int i = 1; i < n; ++i)
+        if(ki[i].first == ki[i-1].first) {
+            std::sort(&myParticles[1], &myParticles[n+1]);
+            return;
+        }
+    // src[j]: index of the particle that goes to j; j once it is there
+    std::vector<int> src(n+1);
+    for(int i = 0; i < n; ++i)
+        src[i+1] = ki[i].second;
+    for(int t = 1; t <= n; ++t) {
+        if(src[t] == t)
+            continue;
+        GravityParticle tmp = myParticles[t];
+        int j = t;
+        while(src[j] != t) {
+            const int k = src[j];
+            myParticles[j] = myParticles[k];
+            src[j] = j;
+            j = k;
+        }
+        myParticles[j] = tmp;
+        src[j] = j;
+    }
+}
+
 /// After the bounding box has been found, we can assign keys to the particles
 void TreePiece::assignKeys(CkReductionMsg* m) {
 	if(m->getSize() != sizeof(OrientedBox<float>)) {
@@ -150,7 +210,7 @@ void TreePiece::assignKeys(CkReductionMsg* m) {
 	      //
 	      Vector3D<float> bcenter = boundingBox.center();
               // The magic number below is approximately 2^(-19)
-              const float fEps = 1.0 + 1.91e-6;  // slop to ensure keys fall
+              const float fEps = 1.0 + 1.91e-2;  // slop to ensure keys fall
                                                  // between 0 and 1.
 	      bsize = Vector3D<float>(fEps*0.5*max);
 	      boundingBox = OrientedBox<float>(bcenter-bsize, bcenter+bsize);
@@ -161,11 +221,19 @@ void TreePiece::assignKeys(CkReductionMsg* m) {
               if(myNumParticles > 0) {
                   myParticles[0].key = firstPossibleKey;
                   myParticles[myNumParticles+1].key = lastPossibleKey;
-                  for(unsigned int i = 0; i < myNumParticles; ++i) {
-                    myParticles[i+1].key = generateKey(myParticles[i+1].position,
-                                                       boundingBox);
+                  // After a small drift the particles are mostly still in
+                  // key order: note while assigning whether they are.
+                  bool bSorted = true;
+                  SFC::Key prevKey = 0;
+                  for(unsigned int i = 1; i <= myNumParticles; ++i) {
+                    const SFC::Key k = particleKey(myParticles[i].position,
+                                                   boundingBox);
+                    myParticles[i].key = k;
+                    if(i > 1 && k < prevKey) bSorted = false;
+                    prevKey = k;
                   }
-                  sort(&myParticles[1], &myParticles[myNumParticles+1]);
+                  if(!bSorted)
+                      sortParticlesByKey();
               }
 	}
 
@@ -187,6 +255,37 @@ void TreePiece::assignKeys(CkReductionMsg* m) {
 }
 
 
+
+/// @brief assignKeys() for a bounding box that a drift with deferred keys
+/// (driftAll() buildTree 2) reduced to Main.  In a periodic box that drift
+/// also deferred the wrap (DriftArgs::bDeferWrap): wrapDeferred() first.
+void TreePiece::assignKeysBox(const OrientedBox<float> &box,
+                              const CkCallback &cb) {
+  callback = cb;
+  if(bPeriodic)
+    wrapDeferred();
+  assignKeys(CkReductionMsg::buildNew(sizeof(OrientedBox<float>), &box));
+}
+
+/// @brief The wrap that a drift deferred (DriftArgs::bDeferWrap): every
+/// particle into the periodic box.  The drift has grown the bounding box
+/// with the wrapped positions.
+void TreePiece::wrapDeferred()
+{
+  for(unsigned int i = 1; i <= myNumParticles; ++i)
+    wrapIntoBox(myParticles[i].position);
+}
+
+/// @brief This substep keeps the keys, order and pieces of the particles
+/// (Main::keepKeys()): save the load of the phase that ended, as
+/// unshuffleParticlesWoDD() does before a re-sort.
+void TreePiece::keepKeysNoSort(const CkCallback &cb) {
+  bKeysKept = true;
+  if (dm == NULL)
+    dm = (DataManager*)CkLocalNodeBranch(dataManagerID);
+  populateSavedPhaseData(iPrevRungLB, getObjTime(), nPrevActiveParts);
+  contribute(cb);
+}
 
 /**************ORB Decomposition***************/
 
@@ -534,10 +633,12 @@ void TreePiece::evaluateParticleCounts(ORBSplittersMsg *splittersMsg)
 }
 
 #ifdef REDUCTION_HELPER
-void ReductionHelper::evaluateBoundaries(SFC::Key* keys, const int n, int skipEvery, const CkCallback& cb){
+void ReductionHelper::evaluateBoundaries(SFC::Key* keys, const int n, int skipEvery, int maxRung, const CkCallback& cb){
   splitters.assign(keys, keys + n);
   if(localTreePieces.presentTreePieces.size() == 0){
     int numBins = skipEvery ? n - (n-1)/(skipEvery+1) - 1 : n - 1;
+    if(bWorkDD && domainDecomposition == Oct_dec)
+      numBins *= 2;     // the bin weights follow the counts
     int64_t *dummy = new int64_t[numBins];
     for(int i = 0; i < numBins; i++) dummy[i] = 0;
     contribute(sizeof(int64_t)*numBins, dummy, CkReduction::sum_long, cb);
@@ -546,7 +647,7 @@ void ReductionHelper::evaluateBoundaries(SFC::Key* keys, const int n, int skipEv
   }
 
   for(int i = 0; i < localTreePieces.presentTreePieces.size(); i++){
-    localTreePieces.presentTreePieces[i]->evaluateBoundaries(keys, n, skipEvery, cb);
+    localTreePieces.presentTreePieces[i]->evaluateBoundaries(keys, n, skipEvery, maxRung, cb);
   }
 }
 
@@ -576,7 +677,7 @@ void ReductionHelper::evaluateBoundaries(const CkBitVector &binsToSplit, const C
   if (newSplitters.back() != lastPossibleKey) {
     newSplitters.push_back(lastPossibleKey);
   }
-  evaluateBoundaries(&newSplitters[0], newSplitters.size(), 0, cb);
+  evaluateBoundaries(&newSplitters[0], newSplitters.size(), 0, MAXRUNG, cb);
 }
 
 #endif
@@ -590,25 +691,35 @@ void ReductionHelper::evaluateBoundaries(const CkBitVector &binsToSplit, const C
 /// evaluated.  Hence the counts between the end of one group, and the
 /// start of the next group are not evaluated.  This feature is used
 /// by the Oct decomposition.
-void TreePiece::evaluateBoundaries(SFC::Key* keys, const int n, int skipEvery, const CkCallback& cb){
+/// With bWorkDD the Oct decomposition also gets the work weight of each
+/// bin (computeDDWeights()), after the counts: 2*numBins values.  The
+/// first evaluation of a decomposition (skipEvery 0) computes the weights.
+void TreePiece::evaluateBoundaries(SFC::Key* keys, const int n, int skipEvery, int maxRung, const CkCallback& cb){
 #ifdef COSMO_EVENT
   double startTimer = CmiWallTimer();
 #endif
 
   int numBins = skipEvery ? n - (n-1)/(skipEvery+1) - 1 : n - 1;
+  const bool bWeights = bWorkDD && domainDecomposition == Oct_dec;
+  const int numOut = bWeights ? 2*numBins : numBins;
+  if(bWeights && skipEvery == 0)
+    computeDDWeights(maxRung);
 
   //this array will contain the number of particles I own in each bin
   int64_t *myCounts;
 
 #ifdef REDUCTION_HELPER
-  myCounts = new int64_t[numBins];
+  // Count straight into the PE-wide sum: this piece touches only the bins
+  // of its own key range, not all numBins.
+  ReductionHelper *helper = reductionHelperProxy.ckLocalBranch();
+  myCounts = helper->binCountsFor(numOut);
 #else
   //myBinCounts.assign(numBins, 0);
-  myBinCounts.resize(numBins);
+  myBinCounts.resize(numOut);
   myCounts = myBinCounts.getVec();
+  memset(myCounts, 0, numOut*sizeof(int64_t));
 #endif
-
-  memset(myCounts, 0, numBins*sizeof(int64_t));
+  int64_t *myWeights = bWeights ? myCounts + numBins : NULL;
 
   if (myNumParticles > 0) {
     Key* endKeys = keys+n;
@@ -671,7 +782,10 @@ void TreePiece::evaluateBoundaries(SFC::Key* keys, const int n, int skipEvery, c
       /// this tells me the number of particles between the
       /// last two splitter keys
       if (skip != 0) {
-        myCounts[binIter] = ((int64_t)(binEnd - binBegin));
+        myCounts[binIter] += ((int64_t)(binEnd - binBegin));
+        if (myWeights)
+          myWeights[binIter] += ddWeightPrefix[binEnd - myParticles - 1]
+            - ddWeightPrefix[binBegin - myParticles - 1];
         ++binIter;
         --skip;
       } else {
@@ -679,6 +793,16 @@ void TreePiece::evaluateBoundaries(SFC::Key* keys, const int n, int skipEvery, c
       }
       if(&myParticles[myNumParticles+1] <= binEnd) break;
       binBegin = binEnd;
+      // Go straight to the bin of the next particle: the bins in between
+      // hold none of my particles.  A piece can span many bins, e.g. after
+      // one of its particles wrapped through the periodic boundary.
+      Key *next = lower_bound(keyIter + 1, endKeys, binBegin->key);
+      if (next != keyIter + 1) {
+        ptrdiff_t ik = next - keys;
+        binIter = skipEvery ? ik - (ik-1)/(skipEvery+1) - 1 : ik - 1;
+        skip = skipEvery ? skipEvery - (ik-1) % (skipEvery+1) : -1;
+        keyIter = next - 1;
+      }
     }
 
 #ifdef COSMO_EVENTS
@@ -688,11 +812,79 @@ void TreePiece::evaluateBoundaries(SFC::Key* keys, const int n, int skipEvery, c
   
   //send my bin counts back in a reduction
 #ifdef REDUCTION_HELPER
-  reductionHelperProxy.ckLocalBranch()->reduceBinCounts(numBins, myCounts, cb);
-  delete[] myCounts;
+  helper->reduceBinCounts(numOut, cb);
 #else
-  contribute(numBins * sizeof(int64_t), myCounts, CkReduction::sum_long, cb);
+  contribute(numOut * sizeof(int64_t), myCounts, CkReduction::sum_long, cb);
 #endif
+}
+
+/// @brief Work weights of my particles for a work-weighted Oct
+/// decomposition, into ddWeightPrefix (summed in key order).
+///
+/// A particle's weight is its expected work in one big step: for each
+/// phase (rung) on which it is active, the measured load of this piece in
+/// that phase per active particle (as the load balancer predicts it, see
+/// phaseLoadsOut()), times the number of substeps of that phase in a big
+/// step (1 for rung 0, 2^(r-1) for rung r > 0) up to maxRung, the top rung
+/// of the big step (phases above it hold old loads).  The phase that just ended
+/// has not been saved yet (populateSavedPhaseData() runs when the
+/// particles move): its load is the current object time.  Weights are
+/// integers (ns) so that the reduced sums do not depend on their order.
+void TreePiece::computeDDWeights(int maxRung) {
+  ddWeightPrefix.resize(myNumParticles + 1);
+  ddWeightPrefix[0] = 0;
+  if (myNumParticles == 0) return;
+
+  std::vector<double> load(savedPhaseLoad);
+  std::vector<unsigned int> parts(savedPhaseParticle);
+  if (!bPhaseLoadSaved) {
+    int phase = iPrevRungLB;
+    unsigned int nAct = nPrevActiveParts;
+    if (phase == -1) {
+      phase = 0;
+      nAct = myNumParticles;
+    }
+    if (phase >= (int)load.size()) {
+      load.resize(phase + 1, -1.0);
+      parts.resize(phase + 1, 0);
+    }
+    load[phase] = getObjTime();
+    parts[phase] = nAct;
+  }
+  const int nPhase = load.size();
+  auto have = [&](int r) { return r < nPhase && load[r] > -0.5; };
+
+  // cumRung[r]: work of a particle active on rungs 0..r;
+  // wAll: load that follows all particles (phases without actives)
+  maxRung = std::min(std::max(maxRung, 0), MAXRUNG);
+  double cumRung[MAXRUNG + 1];
+  double wAll = 0.0;
+  const double perPart0 = have(0) ? load[0] / myNumParticles : 0.0;
+  double cum = 0.0;
+  for (int r = 0; r <= maxRung; r++) {
+    const double nSub = (r == 0) ? 1.0 : (double)(1 << (r - 1));
+    if (have(r) && parts[r] != 0)
+      cum += nSub * load[r] / parts[r];
+    else if (bLBInactiveLoad && have(r) && load[r] > 0.0)
+      wAll += nSub * load[r] / myNumParticles;
+    else
+      cum += nSub * perPart0;
+    cumRung[r] = cum;
+  }
+  double wFB = 0.0;
+  if (have(PHASE_FEEDBACK) && parts[PHASE_FEEDBACK] != 0)
+    wFB = load[PHASE_FEEDBACK] / parts[PHASE_FEEDBACK];
+
+  int64_t sum = 0;
+  for (int i = 1; i <= myNumParticles; i++) {
+    const GravityParticle &p = myParticles[i];
+    const int r = std::min(std::max((int)p.rung, 0), maxRung);
+    double w = wAll + cumRung[r];
+    if (p.isGas() || p.isStar())
+      w += wFB;
+    sum += (int64_t)llround(w * 1e9);
+    ddWeightPrefix[i] = sum;
+  }
 }
 
 void TreePiece:: resetObjectLoad(const CkCallback& cb) {
@@ -701,13 +893,14 @@ void TreePiece:: resetObjectLoad(const CkCallback& cb) {
     // previous rung 0 calculation.  This should not be a bad approximation.
 
     CkAssert(iPrevRungLB == 0);  // check that the above comment is correct
-    setObjTime(savedPhaseLoad[0]);
+    // An empty piece has no loads
+    setObjTime(havePhaseData(0) ? savedPhaseLoad[0] : 0.0);
     contribute(cb);
 }
 
 void TreePiece::unshuffleParticlesWoDD(const CkCallback& callback) {
   double tpLoad;
-  myShuffleMsg = NULL;
+  keepBegin = keepEnd = keepNGas = keepNStar = 0;
   after_dd_callback = callback;
 
   if (dm == NULL) {
@@ -718,12 +911,13 @@ void TreePiece::unshuffleParticlesWoDD(const CkCallback& callback) {
   populateSavedPhaseData(iPrevRungLB, tpLoad, nPrevActiveParts);
 
   //find my responsibility
-  myPlace = find(dm->responsibleIndex.begin(), dm->responsibleIndex.end(), thisIndex) - dm->responsibleIndex.begin();
+  myPlace = dm->placeOf(thisIndex);
   if (myPlace == dm->responsibleIndex.size()) {
     myPlace = -2;
   }
 
   setNumExpectedNeighborMsgs();
+  nPartBeforeResort = myNumParticles;
 
   if (myNumParticles == 0) {
     incomingParticlesSelf = true;
@@ -740,6 +934,21 @@ void TreePiece::unshuffleParticlesWoDD(const CkCallback& callback) {
     CkCallback cbqd(CkIndex_TreePiece::shuffleAfterQD(), thisProxy);
     CkStartQD(cbqd);
   }
+}
+
+/// @brief Take my place from the DataManager again after domains were
+/// dropped (DataManager::dropEmptyDomains), and with it the number of
+/// neighbours that send me their boundary keys in the tree build.
+void TreePiece::updatePlace(const CkCallback& cb) {
+  if (dm == NULL) {
+    dm = (DataManager*)CkLocalNodeBranch(dataManagerID);
+  }
+  myPlace = dm->placeOf(thisIndex);
+  if (myPlace == dm->responsibleIndex.size()) {
+    myPlace = -2;
+  }
+  setNumExpectedNeighborMsgs();
+  contribute(cb);
 }
 
 /*
@@ -775,12 +984,11 @@ void TreePiece::acceptSortedParticlesFromOther(ParticleShuffleMsg *shuffleMsg) {
  */
 void TreePiece::shuffleAfterQD() {
 
-  // myShuffleMsg holds the particles that came from within this TreePiece
-  // (internal transfer).
-  if (myShuffleMsg != NULL) {
-    incomingParticlesArrived += myShuffleMsg->n;
-    savePhaseData(savedPhaseLoadTmp, savedPhaseParticleTmp, myShuffleMsg->loads,
-        myShuffleMsg->parts_per_phase, myShuffleMsg->nloads);
+  // The particles that stay in this TreePiece (internal transfer)
+  if (keepEnd > 0) {
+    incomingParticlesArrived += keepEnd - keepBegin;
+    savePhaseData(savedPhaseLoadTmp, savedPhaseParticleTmp, keepLoads.data(),
+        keepPartsPerPhase.data(), keepLoads.size());
   }
 
 
@@ -807,17 +1015,15 @@ void TreePiece::shuffleAfterQD() {
 
     int isTPEmpty = 0;
     if (myPlace != -2) {
+      // My domain received no particles: Main drops it
+      // (DataManager::dropEmptyDomains).
       isTPEmpty = 1;
+      dm->noteEmptiedPlace(myPlace, nPartBeforeResort);
     }
     contribute(sizeof(int), &isTPEmpty, CkReduction::logical_or, after_dd_callback);
-    if (myShuffleMsg != NULL) {
-      delete myShuffleMsg;
-    }
     return;
   }
 
-  nStore = (int)((dm->particleCounts[myPlace] + 2)*(1.0 + dExtraStore));
-  myParticles = new GravityParticle[nStore];
   myNumParticles = dm->particleCounts[myPlace];
   incomingParticlesArrived = 0;
   incomingParticlesSelf = false;
@@ -827,17 +1033,13 @@ void TreePiece::shuffleAfterQD() {
   savedPhaseLoadTmp.clear();
   savedPhaseParticleTmp.clear();
 
-  // Merge all the particles which includes the ones received from within and
-  // from outside
-  mergeAllParticlesAndSaveCentroid();
+  // Merge the particles that stayed with the ones received from outside
+  mergeKeptParticlesAndSaveCentroid();
+  keepBegin = keepEnd = 0;
 
   //signify completion with a reduction
   if(verbosity>1) ckout << thisIndex <<" contributing to accept particles"
     <<endl;
-
-  if (myShuffleMsg != NULL) {
-    delete myShuffleMsg;
-  }
 
   deleteTree();
 
@@ -845,135 +1047,158 @@ void TreePiece::shuffleAfterQD() {
   contribute(sizeof(int), &isTPEmpty, CkReduction::logical_or, after_dd_callback);
 }
 
+/// @brief Where the gas (or star) data of one type go when they are
+/// packed into store[0, nNew), nNew being the number of such particles.
+///
+/// The data of particles that stayed in this TreePiece is in store
+/// already; entries below nNew stay where they are.  The others (kept
+/// entries at nNew or above, and the data of particles that arrived,
+/// which points into the arrival buffers) move into the free slots
+/// below nNew.  note() is called for the particles of the type in
+/// index order, then fill() moves the data.
+template <typename T>
+struct ExtraDataPacker {
+  T *store;
+  int nNew;
+  std::vector<char> used;
+  std::vector<int> moved;
+  ExtraDataPacker(T *s, int n) : store(s), nNew(n), used(n, 0) {}
+  void note(GravityParticle *parts, int i) {
+    T *e = (T *)parts[i].extraData;
+    if (e >= store && e < store + nNew) used[e - store] = 1;
+    else moved.push_back(i);
+  }
+  void fill(GravityParticle *parts) {
+    int j = 0;
+    for (int i : moved) {
+      while (used[j]) j++;
+      CkAssert(j < nNew);
+      store[j] = *(T *)parts[i].extraData;
+      parts[i].extraData = &store[j++];
+    }
+  }
+};
+
+/// @brief Pack the gas (or star) data of particles [1, n] of one type
+/// into store[0, nNew) as ExtraDataPacker does.  If nStore < nNeed, all
+/// entries go into a new store of nStoreNew entries instead.
+template <typename T, typename IsType>
+static void packExtraData(GravityParticle *parts, int n, IsType isType,
+                          T *&store, int &nStore, int nNew, int nNeed,
+                          int nStoreNew) {
+  if (nStore < nNeed) {
+    T *newStore = new T[nStoreNew];
+    int j = 0;
+    for (int i = 1; i <= n; i++) {
+      if (isType(parts[i])) {
+        newStore[j] = *(T *)parts[i].extraData;
+        parts[i].extraData = &newStore[j++];
+      }
+    }
+    if (nStore > 0) delete[] store;
+    store = newStore;
+    nStore = nStoreNew;
+    return;
+  }
+  ExtraDataPacker<T> packer(store, nNew);
+  for (int i = 1; i <= n; i++)
+    if (isType(parts[i])) packer.note(parts, i);
+  packer.fill(parts);
+}
+
 /*
- * Merge the particles in sorted order. The particles include the ones that are
- * within this TreePiece as well as received from outside.
+ * Merge the particles that stayed in this TreePiece,
+ * myParticles[keepBegin, keepEnd), with the ones received from outside into
+ * myParticles[1, myNumParticles], in key order; among equal keys the
+ * received particles come first.  The merge runs from the back, so kept
+ * particles move only as far as the received ones push them.  The gas and
+ * star data of kept particles stay where they are unless they are needed to
+ * fill a gap: the data end up packed in [0, myNumSPH) and [0, myNumStar).
+ * The arrays are reallocated, with the usual extra storage, only when less
+ * than half of that extra storage would be left.
  * Since we are iterating over the particles, we might as well calculate the
  * centroid of the TreePiece.
  */
-void TreePiece::mergeAllParticlesAndSaveCentroid() {
-  int nSPH = 0;
-  int nStar = 0;
+void TreePiece::mergeKeptParticlesAndSaveCentroid() {
+  const int nKeep = keepEnd - keepBegin;
+  const int nIn = myTmpShuffleParticle.size();
+  CkAssert(nKeep + nIn == myNumParticles);
 
-  // myShuffleLoc keeps a count of number of external particles received.
-  nSPH = myTmpShuffleSphParticle.size();
-  nStar = myTmpShuffleStarParticle.size();
-  if (myShuffleMsg != NULL) {
-    nSPH += myShuffleMsg->nSPH;
-    nStar += myShuffleMsg->nStar;
+  // Room for the particles and the two boundary particles
+  int nFresh = (int)((myNumParticles + 2)*(1.0 + dExtraStore));
+  if (nStore < myNumParticles + 2 + (nFresh - myNumParticles - 2)/2) {
+    GravityParticle *newParticles = new GravityParticle[nFresh];
+    std::copy(myParticles + keepBegin, myParticles + keepEnd, newParticles + 1);
+    if (nStore > 0) delete[] myParticles;
+    myParticles = newParticles;
+    nStore = nFresh;
+  }
+  else if (keepBegin > 1) {
+    std::copy(myParticles + keepBegin, myParticles + keepEnd, myParticles + 1);
   }
 
-  myNumSPH = nSPH;
-  nStoreSPH = (int)(myNumSPH*(1.0 + dExtraStore));
-  if(nStoreSPH > 0) mySPHParticles = new extraSPHData[nStoreSPH];
-  else mySPHParticles = NULL;
-
-  myNumStar = nStar;
-  allocateStars();
-
-  nSPH = 0;
-  nStar = 0;
-
-  // myTmpShuffle__Particle holds the particles that came from external
-  // TreePieces
-  // Copy the gas and star data from the tmpshufflemsg array
-  memcpy(&mySPHParticles[nSPH], &myTmpShuffleSphParticle[0],
-      myTmpShuffleSphParticle.size()*sizeof(extraSPHData));
-  nSPH += myTmpShuffleSphParticle.size();
-  memcpy(&myStarParticles[nStar], &myTmpShuffleStarParticle[0],
-      myTmpShuffleStarParticle.size()*sizeof(extraStarData));
-  nStar += myTmpShuffleStarParticle.size();
+  // The gas and star data of the particles that came from outside stay in
+  // the arrival buffers until packExtraData() below.
   int iGas = 0;
   int iStar = 0;
-
-  // Set the location of the star data in the particle data for the ones that
-  // came in from an external TreePiece.
-  for (int i = 0; i < myTmpShuffleParticle.size(); i++) {
-    if (myTmpShuffleParticle[i].isGas()) {
-      myTmpShuffleParticle[i].extraData =
-          (extraSPHData *) &mySPHParticles[iGas];
-      iGas++;
-    } else if (myTmpShuffleParticle[i].isStar()) {
-      myTmpShuffleParticle[i].extraData =
-          (extraStarData *) &myStarParticles[iStar];
-      iStar++;
+  for (GravityParticle &p : myTmpShuffleParticle) {
+    if (p.isGas()) {
+      p.extraData = &myTmpShuffleSphParticle[iGas++];
+    } else if (p.isStar()) {
+      p.extraData = &myTmpShuffleStarParticle[iStar++];
     } else {
-      myTmpShuffleParticle[i].extraData = NULL;
+      p.extraData = NULL;
     }
   }
 
-  // Now copy the SPH and Star for particles that moved within the TreePiece
-  if (myShuffleMsg != NULL) {
-    memcpy(&mySPHParticles[nSPH], myShuffleMsg->pGas,
-        (myShuffleMsg->nSPH)*sizeof(extraSPHData));
-    nSPH += (myShuffleMsg->nSPH);
-    memcpy(&myStarParticles[nStar], myShuffleMsg->pStar,
-        (myShuffleMsg->nStar)*sizeof(extraStarData));
-    nStar += (myShuffleMsg->nStar);
-  }
-
-  // sort is [first, last)
-  // Note that the particles that were received from outside were just
-  // appended to the myTmpShuffleParticle. Though within each shuffleMsg they
-  // will be sorted, when they are appended the myTmpShuffleParticle need not
-  // sorted.
   // Sort the items that came from outside. Since we expect them to be a small
   // number this sort is used
   sort(myTmpShuffleParticle.begin(), myTmpShuffleParticle.end());
 
-  int left, right, tmp;
-  left = right = 0;
-  tmp = 1;
-  int leftend = 0;
-  if (myShuffleMsg != NULL) {
-    leftend = myShuffleMsg->n;
+  int s = nKeep;
+  int t = nIn - 1;
+  int w = myNumParticles;
+  while (t >= 0) {
+    if (s >= 1 && !(myParticles[s] < myTmpShuffleParticle[t])) {
+      myParticles[w--] = myParticles[s--];
+    } else {
+      myParticles[w--] = myTmpShuffleParticle[t--];
+    }
   }
-  int rightend = myTmpShuffleParticle.size();
+
+  myNumSPH = keepNGas + myTmpShuffleSphParticle.size();
+  myNumStar = keepNStar + myTmpShuffleStarParticle.size();
+  int nFreshSPH = (int)(myNumSPH*(1.0 + dExtraStore));
+  int nNeedSPH = myNumSPH + (nFreshSPH - myNumSPH)/2;
+  // As allocateStars(): room for stars that form out of the gas
+  int nFreshStar = (int)(myNumStar*(1.0 + dExtraStore)) + 12
+    + (int)(myNumSPH*dExtraStore);
+  int nNeedStar = myNumStar + (nFreshStar - myNumStar)/2;
   Vector3D<double> vCenter(0.0, 0.0, 0.0);
-
-  // merge sort. myShuffleMsg contains sorted particles and so does
-  // myTmpShuffleParticles. myTmpShuffleParticles contain particles that were
-  // transferred from outside this TreePiece. As they come in, they are merged
-  // in sorted order.
-
-  // For the particles that came from outside, the extraData field is already
-  // set above.
-  // when merging the pointer to the star data has to be set for the particles
-  // that moved within.
-  while (left < leftend && right < rightend) {
-    if (myShuffleMsg->particles[left] < myTmpShuffleParticle[right]) {
-      myParticles[tmp] = myShuffleMsg->particles[left++];
-      if (myParticles[tmp].isGas()) {
-        myParticles[tmp].extraData = (extraSPHData *) &mySPHParticles[iGas++];
-      } else if (myParticles[tmp].isStar()) {
-        myParticles[tmp].extraData = (extraStarData *) &myStarParticles[iStar++];
-      } else {
-        myParticles[tmp].extraData = NULL;
-      }
-    } else {
-      myParticles[tmp] = myTmpShuffleParticle[right++];
+  if (nStoreSPH >= nNeedSPH && nStoreStar >= nNeedStar) {
+    // Both stores are kept: one pass over the particles for the gas
+    // data, the star data and the centroid
+    ExtraDataPacker<extraSPHData> gas(mySPHParticles, myNumSPH);
+    ExtraDataPacker<extraStarData> star(myStarParticles, myNumStar);
+    for (int i = 1; i <= myNumParticles; i++) {
+      if (myParticles[i].isGas()) gas.note(myParticles, i);
+      if (myParticles[i].isStar()) star.note(myParticles, i);
+      vCenter += myParticles[i].position;
     }
-    vCenter += myParticles[tmp].position;
-    tmp++;
+    gas.fill(myParticles);
+    star.fill(myParticles);
   }
-
-  while (left < leftend) {
-    myParticles[tmp] = myShuffleMsg->particles[left++];
-    if (myParticles[tmp].isGas()) {
-      myParticles[tmp].extraData = (extraSPHData *) &mySPHParticles[iGas++];
-    } else if (myParticles[tmp].isStar()) {
-      myParticles[tmp].extraData = (extraStarData *) &myStarParticles[iStar++];
-    } else {
-      myParticles[tmp].extraData = NULL;
+  else {
+    packExtraData(myParticles, myNumParticles,
+                  [](const GravityParticle &p) { return p.isGas(); },
+                  mySPHParticles, nStoreSPH, myNumSPH, nNeedSPH, nFreshSPH);
+    packExtraData(myParticles, myNumParticles,
+                  [](const GravityParticle &p) { return p.isStar(); },
+                  myStarParticles, nStoreStar, myNumStar, nNeedStar,
+                  nFreshStar);
+    for (int i = 1; i <= myNumParticles; i++) {
+      vCenter += myParticles[i].position;
     }
-    vCenter += myParticles[tmp].position;
-    tmp++;
-  }
-
-  while (right < rightend) {
-    myParticles[tmp] = myTmpShuffleParticle[right++];
-    vCenter += myParticles[tmp].position;
-    tmp++;
   }
 
   // Clear all the tmp datastructures which were holding the migrated particles
@@ -1015,7 +1240,7 @@ void TreePiece::unshuffleParticles(CkReductionMsg* m){
   populateSavedPhaseData(iPrevRungLB, tpLoad, nPrevActiveParts);
   callback = *static_cast<CkCallback *>(m->getData());
 
-  myPlace = find(dm->responsibleIndex.begin(), dm->responsibleIndex.end(), thisIndex) - dm->responsibleIndex.begin();
+  myPlace = dm->placeOf(thisIndex);
   if (myPlace == dm->responsibleIndex.size()) {
     myPlace = -2;
   }
@@ -1032,6 +1257,29 @@ void TreePiece::unshuffleParticles(CkReductionMsg* m){
   }
   */
 
+  if(bNodeShuffle) {
+    // Node-aggregated exchange: register my outgoing bins with the
+    // DataManager, then contribute my (index, node) pair.  The
+    // reduction gives every node the routing table and tells it that
+    // all of its pieces have registered (DataManager::startNodeShuffle).
+    if(myNumParticles > 0) {
+      computeShuffleBins();
+      dm->registerShuffle(this);
+    }
+    else {
+      incomingParticlesSelf = true;
+    }
+    int loc[2] = {thisIndex, CkMyNode()};
+    contribute(sizeof(loc), loc, CkReduction::set,
+               CkCallback(CkIndex_DataManager::startNodeShuffle((CkReductionMsg*)NULL),
+                          dMProxy));
+    if(myNumParticles == 0)
+      checkNodeShuffleComplete();
+    delete m;
+    return;
+  }
+
+  keepBegin = keepEnd = keepNGas = keepNStar = 0;
   if (myNumParticles == 0) {
     incomingParticlesSelf = true;
     acceptSortedParticles(NULL);
@@ -1040,8 +1288,68 @@ void TreePiece::unshuffleParticles(CkReductionMsg* m){
   }
 
   sendParticlesDuringDD(false);
+  if (keepEnd > 0) {
+    // The particles that stay here count as arrived
+    incomingParticlesArrived += keepEnd - keepBegin;
+    savePhaseData(savedPhaseLoadTmp, savedPhaseParticleTmp, keepLoads.data(),
+        keepPartsPerPhase.data(), keepLoads.size());
+  }
   acceptSortedParticles(NULL);
   delete m;
+}
+
+/// @brief Count the particles [binBegin, binEnd) per phase and compute the
+/// share of each phase's load that they take to another TreePiece.
+/// @param parts_per_phase Zeroed array of savedPhaseLoad.size() counts.
+/// @param loads Zeroed array of savedPhaseLoad.size() loads.
+void TreePiece::phaseLoadsOut(GravityParticle *binBegin,
+                              GravityParticle *binEnd,
+                              unsigned int *parts_per_phase, double *loads) {
+  int saved_phase_len = savedPhaseLoad.size();
+  int nPartOut = binEnd - binBegin;
+
+  // Calculate the number of particles leaving the treepiece per phase:
+  // those with rung >= phase, from a histogram of the rungs
+  unsigned int nPerRung[MAXRUNG + 1] = {0};
+  unsigned int nGasStar = 0;
+  for(GravityParticle *pPart = binBegin; pPart < binEnd; pPart++) {
+    if (pPart->rung >= 0)
+      nPerRung[std::min(pPart->rung, MAXRUNG)]++;
+    if (pPart->isGas() || pPart->isStar())
+      nGasStar++;
+  }
+  unsigned int nAtOrAbove = 0;
+  for(int i = MAXRUNG; i >= 0; i--) {
+    nAtOrAbove += nPerRung[i];
+    if (i < saved_phase_len)
+      parts_per_phase[i] += nAtOrAbove;
+  }
+  if(havePhaseData(PHASE_FEEDBACK))
+    parts_per_phase[PHASE_FEEDBACK] += nGasStar;
+
+  // Calculate the partial load per phase
+  for (int i = 0; i < saved_phase_len; i++) {
+    if (havePhaseData(i) && savedPhaseParticle[i] != 0) {
+        double dLoadFrac = parts_per_phase[i]
+                            / (float) savedPhaseParticle[i];
+        /*
+         * The following can happen if the number of particles on
+         * a given rung increases significantly because of a
+         * timestep adjustment.
+         */
+        if (dLoadFrac > 1.0) dLoadFrac = 1.0;
+        loads[i] = savedPhaseLoad[i] * dLoadFrac;
+    } else if (bLBInactiveLoad && havePhaseData(i)
+               && savedPhaseLoad[i] > 0.0 && myNumParticles != 0) {
+        // This piece had work on rung i without a particle active on
+        // it (neighbours of actives, or work on all particles): that
+        // load follows all of its particles.
+        loads[i] = savedPhaseLoad[i] * (nPartOut / (float) myNumParticles);
+    } else if (havePhaseData(0) && myNumParticles != 0) {
+      loads[i] = savedPhaseLoad[0] *
+        (parts_per_phase[i] / (float) myNumParticles);
+    }
+  }
 }
 
 void TreePiece::sendParticlesDuringDD(bool withqd) {
@@ -1066,7 +1374,27 @@ void TreePiece::sendParticlesDuringDD(bool withqd) {
     int nPartOut = binEnd - binBegin;
     int saved_phase_len = savedPhaseLoad.size();
 
-    if(nPartOut > 0) {
+    if(nPartOut > 0 && *responsibleIter == thisIndex) {
+      // These particles stay here, in place: only their count and their
+      // share of the phase loads are needed (shuffleAfterQD()).
+      keepBegin = binBegin - myParticles;
+      keepEnd = binEnd - myParticles;
+      for(GravityParticle *pPart = binBegin; pPart < binEnd; pPart++) {
+        if(pPart->isGas())
+          keepNGas++;
+        if(pPart->isStar())
+          keepNStar++;
+      }
+      keepLoads.assign(saved_phase_len, 0.0);
+      keepPartsPerPhase.assign(saved_phase_len, 0);
+      phaseLoadsOut(binBegin, binEnd, keepPartsPerPhase.data(),
+                    keepLoads.data());
+      if (verbosity > 1)
+        CkPrintf("TreePiece %d: keeping %d / %d particles: %d\n",
+            thisIndex, nPartOut, myNumParticles,
+            nPartOut*10000/myNumParticles);
+    }
+    else if(nPartOut > 0) {
       int nGasOut = 0;
       int nStarOut = 0;
       for(GravityParticle *pPart = binBegin; pPart < binEnd;
@@ -1081,38 +1409,9 @@ void TreePiece::sendParticlesDuringDD(bool withqd) {
         = new (saved_phase_len, saved_phase_len, nPartOut, nGasOut, nStarOut)
         ParticleShuffleMsg(saved_phase_len, nPartOut, nGasOut, nStarOut);
       memset(shuffleMsg->parts_per_phase, 0, saved_phase_len*sizeof(unsigned int));
-
-      // Calculate the number of particles leaving the treepiece per phase
-      for(GravityParticle *pPart = binBegin; pPart < binEnd; pPart++) {
-        for(int i = 0; i < saved_phase_len; i++) {
-          if (pPart->rung >= i) {
-            shuffleMsg->parts_per_phase[i] = shuffleMsg->parts_per_phase[i] + 1;
-          }
-        }
-        if(havePhaseData(PHASE_FEEDBACK)
-           && (pPart->isGas() || pPart->isStar()))
-            shuffleMsg->parts_per_phase[PHASE_FEEDBACK] += 1;
-      }
-
       memset(shuffleMsg->loads, 0.0, saved_phase_len*sizeof(double));
-
-      // Calculate the partial load per phase
-      for (int i = 0; i < saved_phase_len; i++) {
-        if (havePhaseData(i) && savedPhaseParticle[i] != 0) {
-            double dLoadFrac = shuffleMsg->parts_per_phase[i]
-                                / (float) savedPhaseParticle[i];
-            /*
-             * The following can happen if the number of particles on
-             * a given rung increases significantly because of a
-             * timestep adjustment.
-             */
-            if (dLoadFrac > 1.0) dLoadFrac = 1.0;
-            shuffleMsg->loads[i] = savedPhaseLoad[i] * dLoadFrac;
-        } else if (havePhaseData(0) && myNumParticles != 0) {
-          shuffleMsg->loads[i] = savedPhaseLoad[0] *
-            (shuffleMsg->parts_per_phase[i] / (float) myNumParticles);
-        }
-      }
+      phaseLoadsOut(binBegin, binEnd, shuffleMsg->parts_per_phase,
+                    shuffleMsg->loads);
 
       if (verbosity>=3)
         CkPrintf("me:%d to:%d nPart :%d, nGas:%d, nStar: %d\n",
@@ -1142,11 +1441,7 @@ void TreePiece::sendParticlesDuringDD(bool withqd) {
           CkPrintf("TreePiece %d: keeping %d / %d particles: %d\n",
               thisIndex, nPartOut, myNumParticles,
               nPartOut*10000/myNumParticles);
-        if (withqd) {
-          myShuffleMsg = shuffleMsg;
-        } else {
-          acceptSortedParticles(shuffleMsg);
-        }
+        acceptSortedParticles(shuffleMsg);
       }
       else {
         if (withqd) {
@@ -1159,35 +1454,342 @@ void TreePiece::sendParticlesDuringDD(bool withqd) {
     if(&myParticles[myNumParticles + 1] <= binEnd)
       break;
     binBegin = binEnd;
+    // Go straight to the bin of the next particle (the bins in between
+    // hold none of my particles).
+    vector<Key>::iterator next = lower_bound(iter + 1, dm->boundaryKeys.end(),
+                                             binBegin->key);
+    responsibleIter += next - iter - 1;
+    iter = next - 1;
   }
   incomingParticlesSelf = true;
+  myNumParticles = 0;
+  myNumSPH = 0;
+  myNumStar = 0;
+  // Particles that stay here keep their memory
+  if (keepEnd > 0)
+    return;
   // All particles are now sent; their memory may be released
   delete[] myParticles;
   myParticles = NULL;
-  myNumParticles = 0;
   nStore = 0;
   if (nStoreSPH > 0){
       delete[] mySPHParticles;
       mySPHParticles = NULL;
   }
-  myNumSPH = 0;
   nStoreSPH = 0;
   if (nStoreStar > 0){
       delete[] myStarParticles;
       myStarParticles = NULL;
   }
-  myNumStar = 0;
   nStoreStar = 0;
 }
 
 /// Accept particles from other TreePieces once the sorting has finished
+
+/// @brief Node-aggregated exchange (bNodeShuffle): split my sorted
+/// particles into bins, one per destination TreePiece, with the
+/// per-phase loads of phaseLoadsOut() as in sendParticlesDuringDD().
+///
+/// Only bins with particles are recorded.  The offsets into the node
+/// message are assigned later by DataManager::startNodeShuffle().
+void TreePiece::computeShuffleBins() {
+  myShuffleBins.clear();
+  myShuffleLoads.clear();
+  myShuffleParts.clear();
+
+  GravityParticle *binBegin = &myParticles[1];
+  vector<Key>::iterator iter =
+    lower_bound(dm->boundaryKeys.begin(), dm->boundaryKeys.end(),
+        binBegin->key);
+  vector<Key>::const_iterator endKeys = dm->boundaryKeys.end();
+  int offset = iter - dm->boundaryKeys.begin() - 1;
+  vector<int>::iterator responsibleIter = dm->responsibleIndex.begin() + offset;
+  int saved_phase_len = savedPhaseLoad.size();
+
+  GravityParticle *binEnd;
+  GravityParticle dummy;
+  for( ; iter != endKeys; ++iter, ++responsibleIter) {
+    dummy.key = *iter;
+    //find particles between this and the last key
+    binEnd = upper_bound(binBegin, &myParticles[myNumParticles+1],
+        dummy);
+    int nPartOut = binEnd - binBegin;
+    if(nPartOut > 0) {
+      ShuffleBin b;
+      memset(&b, 0, sizeof(b));
+      b.destPiece = *responsibleIter;
+      b.destNode = -1;
+      b.srcFirst = binBegin - myParticles;
+      b.nPart = nPartOut;
+      for(GravityParticle *pPart = binBegin; pPart < binEnd; pPart++) {
+        if(pPart->isGas())
+          b.nGas++;
+        if(pPart->isStar())
+          b.nStar++;
+      }
+      b.nLoads = saved_phase_len;
+      b.srcLoad = myShuffleLoads.size();
+      if(saved_phase_len > 0) {
+        myShuffleLoads.resize(b.srcLoad + saved_phase_len, 0.0);
+        myShuffleParts.resize(b.srcLoad + saved_phase_len, 0);
+        phaseLoadsOut(binBegin, binEnd, &myShuffleParts[b.srcLoad],
+                      &myShuffleLoads[b.srcLoad]);
+      }
+      if (verbosity>=3)
+        CkPrintf("me:%d to:%d nPart :%d, nGas:%d, nStar: %d (node bin)\n",
+            thisIndex, b.destPiece, b.nPart, b.nGas, b.nStar);
+      myShuffleBins.push_back(b);
+    }
+    if(&myParticles[myNumParticles + 1] <= binEnd)
+      break;
+    binBegin = binEnd;
+    // Go straight to the bin of the next particle (the bins in between
+    // hold none of my particles).
+    vector<Key>::iterator next = lower_bound(iter + 1, dm->boundaryKeys.end(),
+                                             binBegin->key);
+    responsibleIter += next - iter - 1;
+    iter = next - 1;
+  }
+}
+
+/// @brief Copy my outgoing bins into the DataManager's per-node
+/// messages, release my particle store, and report to the
+/// DataManager; the last local piece to report sends the messages.
+///
+/// Runs on my own PE (local array message from
+/// DataManager::startNodeShuffle), so the copies of all pieces on a
+/// node proceed in parallel.
+void TreePiece::fillNodeShuffle() {
+  bool handedOff = false;
+  for(size_t j = 0; j < myShuffleBins.size(); j++) {
+    ShuffleBin &b = myShuffleBins[j];
+    NodeShuffleBuf *msg = dm->outShuffleBufs[b.destNode];
+    if(msg->isSelf()) {
+      // Destination is in this process: no copy here.  Hand my arrays
+      // to the holder (freed when the last local destination has
+      // copied); the destination gathers straight from them.
+      NodeShuffleBuf::SelfSource &src = msg->selfSources[b.srcIndex];
+      src.particles = myParticles;
+      src.pGas = nStoreSPH > 0 ? mySPHParticles : NULL;
+      src.pStar = nStoreStar > 0 ? myStarParticles : NULL;
+      handedOff = true;
+    }
+    else {
+      GravityParticle *pPartOut = msg->particles + b.iPart;
+      extraSPHData *pGasOut = msg->pGas + b.iGas;
+      extraStarData *pStarOut = msg->pStar + b.iStar;
+      GravityParticle *pEnd = &myParticles[b.srcFirst + b.nPart];
+      for(GravityParticle *pPart = &myParticles[b.srcFirst]; pPart < pEnd;
+          pPart++, pPartOut++) {
+        *pPartOut = *pPart;
+        if(pPart->isGas()) {
+          *pGasOut = *(extraSPHData *)pPart->extraData;
+          pGasOut++;
+        }
+        if(pPart->isStar()) {
+          *pStarOut = *(extraStarData *)pPart->extraData;
+          pStarOut++;
+        }
+      }
+    }
+    if(b.nLoads > 0) {
+      memcpy(msg->loads + b.iLoad, &myShuffleLoads[b.srcLoad],
+             b.nLoads*sizeof(double));
+      memcpy(msg->parts_per_phase + b.iLoad, &myShuffleParts[b.srcLoad],
+             b.nLoads*sizeof(unsigned int));
+    }
+    msg->bins[b.iBin] = b;
+  }
+  myShuffleBins.clear();
+  myShuffleLoads.clear();
+  myShuffleParts.clear();
+
+  // All particles are copied out or handed over; release what is
+  // still mine (handed-over arrays are freed with the holder).
+  if(!handedOff) {
+    delete[] myParticles;
+    if (nStoreSPH > 0)
+      delete[] mySPHParticles;
+    if (nStoreStar > 0)
+      delete[] myStarParticles;
+  }
+  myParticles = NULL;
+  mySPHParticles = NULL;
+  myStarParticles = NULL;
+  myNumParticles = 0;
+  nStore = 0;
+  myNumSPH = 0;
+  nStoreSPH = 0;
+  myNumStar = 0;
+  nStoreStar = 0;
+
+  dm->nodeShuffleFillDone();
+  incomingParticlesSelf = true;
+  checkNodeShuffleComplete();
+}
+
+/// @brief One bin of a node buffer is for me (from
+/// DataManager::deliverNodeShuffle).  Hold it until all my particles
+/// have arrived.
+///
+/// Like acceptSortedParticles(), this can run before
+/// unshuffleParticles() for this decomposition; nothing here depends
+/// on it having run.
+void TreePiece::acceptNodeShuffleBin(intptr_t bufAddr, int iBin) {
+  NodeShuffleBuf *msg = (NodeShuffleBuf *)bufAddr;
+  const ShuffleBin &b = msg->bins[iBin];
+  CkAssert(b.destPiece == thisIndex);
+  incomingNodeBins.push_back(std::make_pair(msg, iBin));
+  incomingParticlesArrived += b.nPart;
+  savePhaseData(savedPhaseLoadTmp, savedPhaseParticleTmp,
+                msg->loads + b.iLoad, msg->parts_per_phase + b.iLoad,
+                b.nLoads);
+  checkNodeShuffleComplete();
+}
+
+/// @brief Node-aggregated counterpart of the completion test in
+/// acceptSortedParticles(): once my own particles are sent and
+/// particleCounts[myPlace] particles have arrived, build my arrays
+/// from the held bins and release the node messages.
+void TreePiece::checkNodeShuffleComplete() {
+  if (dm == NULL)
+    dm = (DataManager*)CkLocalNodeBranch(dataManagerID);
+  myPlace = dm->placeOf(thisIndex);
+  if (myPlace == dm->responsibleIndex.size()) myPlace = -2;
+
+  if (myPlace == -2 || dm->particleCounts[myPlace] == 0) {
+    // No particles assigned to this TreePiece.  Only reached from the
+    // self-done call: no bin is ever addressed to an empty piece.
+    CkAssert(incomingNodeBins.empty());
+    incomingParticlesSelf = false;
+    if(verbosity>1) ckout << thisIndex <<" no particles assigned"<<endl;
+    deleteTree();
+    contribute(callback);
+    return;
+  }
+
+  if (verbosity>=3)
+    ckout << thisIndex <<" waiting for "
+      << dm->particleCounts[myPlace]-incomingParticlesArrived
+      << " particles ("<<dm->particleCounts[myPlace]<<"-"
+      << incomingParticlesArrived<<")"
+      << (incomingParticlesSelf?" self":"")<<endl;
+
+  if(dm->particleCounts[myPlace] != incomingParticlesArrived
+     || !incomingParticlesSelf)
+    return;
+
+  //I've got all my particles
+  nStore = (int)((dm->particleCounts[myPlace] + 2)*(1.0 + dExtraStore));
+  myParticles = new GravityParticle[nStore];
+  myNumParticles = dm->particleCounts[myPlace];
+  incomingParticlesArrived = 0;
+  incomingParticlesSelf = false;
+
+  savedPhaseLoad.swap(savedPhaseLoadTmp);
+  savedPhaseParticle.swap(savedPhaseParticleTmp);
+  savedPhaseLoadTmp.clear();
+  savedPhaseParticleTmp.clear();
+
+  int nSPH = 0;
+  int nStar = 0;
+  for(size_t i = 0; i < incomingNodeBins.size(); i++) {
+    const ShuffleBin &b
+      = incomingNodeBins[i].first->bins[incomingNodeBins[i].second];
+    nSPH += b.nGas;
+    nStar += b.nStar;
+  }
+  myNumSPH = nSPH;
+  nStoreSPH = (int)(myNumSPH*(1.0 + dExtraStore));
+  if(nStoreSPH > 0) mySPHParticles = new extraSPHData[nStoreSPH];
+  else mySPHParticles = NULL;
+
+  myNumStar = nStar;
+  allocateStars();
+
+  int nPart = 0;
+  nSPH = 0;
+  nStar = 0;
+  for(size_t i = 0; i < incomingNodeBins.size(); i++) {
+    NodeShuffleBuf *msg = incomingNodeBins[i].first;
+    const ShuffleBin &b = msg->bins[incomingNodeBins[i].second];
+    if(msg->isSelf()) {
+      // gather straight from the source piece's arrays
+      const GravityParticle *src
+        = msg->selfSources[b.srcIndex].particles + b.srcFirst;
+      memcpy(&myParticles[nPart+1], src, b.nPart*sizeof(GravityParticle));
+      for(int k = 0; k < b.nPart; k++) {
+        const GravityParticle *pPart = src + k;
+        if(pPart->isGas()) {
+          mySPHParticles[nSPH] = *(extraSPHData *)pPart->extraData;
+          nSPH++;
+        }
+        if(pPart->isStar()) {
+          myStarParticles[nStar] = *(extraStarData *)pPart->extraData;
+          nStar++;
+        }
+      }
+      nPart += b.nPart;
+    }
+    else {
+      memcpy(&myParticles[nPart+1], msg->particles + b.iPart,
+             b.nPart*sizeof(GravityParticle));
+      nPart += b.nPart;
+      if(b.nGas > 0)
+        memcpy(&mySPHParticles[nSPH], msg->pGas + b.iGas,
+               b.nGas*sizeof(extraSPHData));
+      nSPH += b.nGas;
+      if(b.nStar > 0)
+        memcpy(&myStarParticles[nStar], msg->pStar + b.iStar,
+               b.nStar*sizeof(extraStarData));
+      nStar += b.nStar;
+    }
+    dm->releaseNodeShuffle(msg);
+  }
+  incomingNodeBins.clear();
+  finishSortedParticles();
+}
+
+/// @brief Common tail of the particle exchange: point gas and star
+/// particles at their extra data, compute the centroid, sort, and
+/// report completion.
+void TreePiece::finishSortedParticles() {
+  // assign gas data pointers and determine centroid
+  int iGas = 0;
+  int iStar = 0;
+  Vector3D<double> vCenter(0.0, 0.0, 0.0);
+  for(int iPart = 0; iPart < myNumParticles; iPart++) {
+    vCenter += myParticles[iPart+1].position;
+    if(myParticles[iPart+1].isGas()) {
+      myParticles[iPart+1].extraData
+        = (extraSPHData *)&mySPHParticles[iGas];
+      iGas++;
+    }
+    else if(myParticles[iPart+1].isStar()) {
+      myParticles[iPart+1].extraData
+        = (extraStarData *)&myStarParticles[iStar];
+      iStar++;
+    }
+    else
+      myParticles[iPart+1].extraData = NULL;
+  }
+
+  sort(myParticles+1, myParticles+myNumParticles+1);
+  savedCentroid = vCenter/(double)myNumParticles;
+  //signify completion with a reduction
+  if(verbosity>1) ckout << thisIndex <<" contributing to accept particles"
+    <<endl;
+
+  deleteTree();
+  contribute(callback);
+}
+
 void TreePiece::acceptSortedParticles(ParticleShuffleMsg *shuffleMsg) {
   //Need to get the place here again.  Getting the place in
   //unshuffleParticles and using it here results in a race condition.
   if (dm == NULL)
     dm = (DataManager*)CkLocalNodeBranch(dataManagerID);
-  myPlace = find(dm->responsibleIndex.begin(), dm->responsibleIndex.end(),
-      thisIndex) - dm->responsibleIndex.begin();
+  myPlace = dm->placeOf(thisIndex);
   if (myPlace == dm->responsibleIndex.size()) myPlace = -2;
 
   // The following assert does not work anymore when TreePieces can
@@ -1221,7 +1823,35 @@ void TreePiece::acceptSortedParticles(ParticleShuffleMsg *shuffleMsg) {
       << (incomingParticlesSelf?" self":"")<<endl;
 
 
-  if(dm->particleCounts[myPlace] == incomingParticlesArrived && incomingParticlesSelf) {
+  if(dm->particleCounts[myPlace] == incomingParticlesArrived && incomingParticlesSelf
+     && keepEnd > 0) {
+    // I've got all my particles; merge the arrivals into the ones that stayed
+    myNumParticles = dm->particleCounts[myPlace];
+    incomingParticlesArrived = 0;
+    incomingParticlesSelf = false;
+    savedPhaseLoad.swap(savedPhaseLoadTmp);
+    savedPhaseParticle.swap(savedPhaseParticleTmp);
+    savedPhaseLoadTmp.clear();
+    savedPhaseParticleTmp.clear();
+    for(size_t iMsg = 0; iMsg < incomingParticlesMsg.size(); iMsg++) {
+      ParticleShuffleMsg *msg = incomingParticlesMsg[iMsg];
+      myTmpShuffleParticle.insert(myTmpShuffleParticle.end(), msg->particles,
+                                  msg->particles + msg->n);
+      myTmpShuffleSphParticle.insert(myTmpShuffleSphParticle.end(), msg->pGas,
+                                     msg->pGas + msg->nSPH);
+      myTmpShuffleStarParticle.insert(myTmpShuffleStarParticle.end(), msg->pStar,
+                                      msg->pStar + msg->nStar);
+      delete msg;
+    }
+    incomingParticlesMsg.clear();
+    mergeKeptParticlesAndSaveCentroid();
+    keepBegin = keepEnd = 0;
+    if(verbosity>1) ckout << thisIndex <<" contributing to accept particles"
+      <<endl;
+    deleteTree();
+    contribute(callback);
+  }
+  else if(dm->particleCounts[myPlace] == incomingParticlesArrived && incomingParticlesSelf) {
     //I've got all my particles
 
     nStore = (int)((dm->particleCounts[myPlace] + 2)*(1.0 + dExtraStore));
@@ -1267,34 +1897,7 @@ void TreePiece::acceptSortedParticles(ParticleShuffleMsg *shuffleMsg) {
     }
 
     incomingParticlesMsg.clear();
-    // assign gas data pointers and determine centroid
-    int iGas = 0;
-    int iStar = 0;
-    Vector3D<double> vCenter(0.0, 0.0, 0.0);
-    for(int iPart = 0; iPart < myNumParticles; iPart++) {
-      vCenter += myParticles[iPart+1].position;
-      if(myParticles[iPart+1].isGas()) {
-        myParticles[iPart+1].extraData
-          = (extraSPHData *)&mySPHParticles[iGas];
-        iGas++;
-      }
-      else if(myParticles[iPart+1].isStar()) {
-        myParticles[iPart+1].extraData
-          = (extraStarData *)&myStarParticles[iStar];
-        iStar++;
-      }
-      else
-        myParticles[iPart+1].extraData = NULL;
-    }
-
-    sort(myParticles+1, myParticles+myNumParticles+1);
-    savedCentroid = vCenter/(double)myNumParticles;
-    //signify completion with a reduction
-    if(verbosity>1) ckout << thisIndex <<" contributing to accept particles"
-      <<endl;
-
-    deleteTree();
-    contribute(callback);
+    finishSortedParticles();
   }
 }
 
@@ -1343,6 +1946,7 @@ void TreePiece::populateSavedPhaseData(int phase, double tp_load,
   }
   savedPhaseLoad[phase] = tp_load;
   savedPhaseParticle[phase] = activeparts;
+  bPhaseLoadSaved = true;
 }
 
 bool TreePiece::havePhaseData(int phase) {
@@ -1403,56 +2007,184 @@ void TreePiece::starCenterOfMass(const CkCallback& cb) {
     contribute(4*sizeof(double), dMassPos, CkReduction::sum_double, cb);
 }
 
-// Sum energies for diagnostics
+// Get max values for diagnostics (gasoline's pkdCalcEandL maxima)
+void TreePiece::calcMaxVals(const CkCallback& cb) {
+  double dMax[EM_NMAX];
+  for (int k = 0; k < EM_NMAX; ++k) dMax[k] = -DBL_MAX;
+  dMax[EM_ALPHA] = 0.0;
+
+  for(unsigned int i = 1; i <= myNumParticles; ++i) {
+      GravityParticle *p = &myParticles[i];
+      if (!TYPETest(p, TYPE_GAS)) continue;
+      dMax[EM_RHOGAS] = max(dMax[EM_RHOGAS], p->fDensity);
+#ifdef MHD
+      Vector3D<double> B = BFromEvolved(p->B(), p->fDensity);
+      double B2 = dot(B, B);
+      if (B2 > 0.0) {
+          double beta = 2.0*p->PoverRho2()*p->fDensity*p->fDensity/B2;
+          dMax[EM_BETA] = max(dMax[EM_BETA], beta);
+          dMax[EM_DIVBERR] = max(dMax[EM_DIVBERR],
+                                 0.5*p->fBall*fabs(p->divB())/sqrt(B2));
+          }
+#endif
+#ifdef CULLENALPHA
+      dMax[EM_ALPHA] = max(dMax[EM_ALPHA], p->CullenAlpha());
+#endif
+#ifdef CHECKQUALITY
+      dMax[EM_Q1] = max(dMax[EM_Q1], fabs(1.0 - p->Q0()));
+      dMax[EM_Q2] = max(dMax[EM_Q2], 0.0);
+      dMax[EM_E0] = max(dMax[EM_E0], sqrt(p->E0()*p->E0()/3.0));
+      dMax[EM_Q4] = max(dMax[EM_Q4], sqrt(p->E1()*p->E1()/3.0));
+#endif
+  }
+  contribute(EM_NMAX*sizeof(double), dMax, CkReduction::max_double, cb);
+}
+
+// Get min values for diagnostics: the minimum plasma beta
+void TreePiece::calcMinVals(const CkCallback& cb) {
+  double dMin[1];
+  dMin[0] = DBL_MAX;
+
+  for(unsigned int i = 1; i <= myNumParticles; ++i) {
+      GravityParticle *p = &myParticles[i];
+      if (!TYPETest(p, TYPE_GAS)) continue;
+#ifdef MHD
+      Vector3D<double> B = BFromEvolved(p->B(), p->fDensity);
+      double B2 = dot(B, B);
+      if (B2 > 0.0)
+          dMin[0] = min(dMin[0], 2.0*p->PoverRho2()*p->fDensity*p->fDensity/B2);
+#endif
+  }
+  contribute(1*sizeof(double), dMin, CkReduction::min_double, cb);
+}
+
+// Sum energies for diagnostics, with gasoline's pkdCalcEandL definitions:
+// L and Llin are over the gas only, T, U, cm and vrms over all particles.
 void TreePiece::calcEnergy(const CkCallback& cb) {
-    double dEnergy[7]; // 0 -> kinetic; 1 -> virial ; 2 -> potential;
-		       // 3-5 -> L; 6 -> thermal
-    Vector3D<double> L;
+    double dSum[ES_NSUM];
+    for (int k = 0; k < ES_NSUM; ++k) dSum[k] = 0.0;
 
-    dEnergy[0] = 0.0;
-    dEnergy[1] = 0.0;
-    dEnergy[2] = 0.0;
-    dEnergy[6] = 0.0;
-    for(unsigned int i = 0; i < myNumParticles; ++i) {
-	GravityParticle *p = &myParticles[i+1];
+    for(unsigned int i = 1; i <= myNumParticles; ++i) {
+        GravityParticle *p = &myParticles[i];
+        double v2 = p->velocity.lengthSquared();
+        dSum[ES_VRMS] += v2;
+        dSum[ES_T] += 0.5*p->mass*v2;
+        dSum[ES_U] += 0.5*p->mass*p->potential;
+        dSum[ES_EVIR] += p->mass*dot(p->treeAcceleration, p->position);
+        dSum[ES_MASS] += p->mass;
+        dSum[ES_CMX] += p->mass*p->position.x;
+        dSum[ES_CMY] += p->mass*p->position.y;
+        dSum[ES_CMZ] += p->mass*p->position.z;
+        if (!TYPETest(p, TYPE_GAS)) continue;
 
-	dEnergy[0] += p->mass*p->velocity.lengthSquared();
-	dEnergy[1] += p->mass*dot(p->treeAcceleration, p->position);
-	dEnergy[2] += p->mass*p->potential;
-	L += p->mass*cross(p->position, p->velocity);
-	if (TYPETest(p, TYPE_GAS))
+        Vector3D<double> L = p->mass*cross(p->position, p->velocity);
+        dSum[ES_LX] += L.x;
+        dSum[ES_LY] += L.y;
+        dSum[ES_LZ] += L.z;
+        dSum[ES_LLINX] += p->mass*p->velocity.x;
+        dSum[ES_LLINY] += p->mass*p->velocity.y;
+        dSum[ES_LLINZ] += p->mass*p->velocity.z;
+        if (p->fDensity > 0.0) dSum[ES_VSYS] += p->mass/p->fDensity;
 #ifdef SUPERBUBBLE
         /* Include hot phase energy */
-	    dEnergy[6] += p->massHot()*p->uHot()+(p->mass-p->massHot())*p->u();
+        dSum[ES_ETH] += p->massHot()*p->uHot()+(p->mass-p->massHot())*p->u();
 #else
-	    dEnergy[6] += p->mass*p->u();
+        dSum[ES_ETH] += p->mass*p->u();
 #endif
-	}
-    dEnergy[0] *= 0.5;
-    dEnergy[2] *= 0.5;
-    dEnergy[3] = L.x;
-    dEnergy[4] = L.y;
-    dEnergy[5] = L.z;
-
-    contribute(7*sizeof(double), dEnergy, CkReduction::sum_double, cb);
+        dSum[ES_RHOGAS] += p->fDensity;
+#ifdef MHD
+        /* Recover physical B and psi/ch from the evolved variables. */
+        Vector3D<double> B = BFromEvolved(p->B(), p->fDensity);
+        double BClean = cleanFromEvolved(p->BClean(), p->fDensity);
+        double B2 = dot(B, B);
+        dSum[ES_EMAG] += 0.5*p->mass*B2/p->fDensity;
+        dSum[ES_ECLEAN] += 0.5*p->mass*BClean*BClean/p->fDensity;
+#ifdef MHD_ENERGYDEBUG
+        dSum[ES_EDEBUG] += p->eDebug();
+#endif
+        if (B2 > 0.0) {
+            dSum[ES_B2] += B2;
+            dSum[ES_BETA] += 2.0*p->PoverRho2()*p->fDensity*p->fDensity;
+            dSum[ES_DIVBERR] += 0.5*p->fBall*fabs(p->divB())/sqrt(B2);
+            }
+        if (p->fDensity > 0.0) {
+            double V = p->mass/p->fDensity;
+            dSum[ES_VDIVB] += V*p->divB();
+            dSum[ES_MWX] -= V*B.x*B.y;
+            dSum[ES_MWY] -= V*B.y*B.z;
+            dSum[ES_MWZ] -= V*B.z*B.x;
+            dSum[ES_RSX] += V*B.x;
+            dSum[ES_RSY] += V*B.y;
+            dSum[ES_RSZ] += V*B.z;
+            dSum[ES_HCROSS] += V*dot(B, p->velocity);
+            }
+#endif
+#ifdef CULLENALPHA
+        dSum[ES_ALPHA] += p->CullenAlpha();
+#endif
+#ifdef CHECKQUALITY
+        dSum[ES_Q1] += fabs(1.0 - p->Q0());
+        // ES_Q2 is gasoline's |1 - Q0_proxy|, and its Q0_proxy is always 1.
+        dSum[ES_E0] += sqrt(p->E0()*p->E0()/3.0);
+        dSum[ES_Q4] += sqrt(p->E1()*p->E1()/3.0);
+#endif
+        dSum[ES_S] += p->mass*log(p->PoverRho2()*pow(p->fDensity,2.0-5./3.));
+        if (p->c() > 0.0) dSum[ES_RMSMACH] += v2/(p->c()*p->c());
+        if (p->fDensity > 0.0)
+            dSum[ES_SE] += 0.5*(p->mass/p->fDensity)*dot(p->curlv(), p->curlv());
+#ifdef SPIN
+        dSum[ES_LERRX] += p->mass*p->Lerr().x;
+        dSum[ES_LERRY] += p->mass*p->Lerr().y;
+        dSum[ES_LERRZ] += p->mass*p->Lerr().z;
+#endif
+    }
+    contribute(ES_NSUM*sizeof(double), dSum, CkReduction::sum_double, cb);
 }
 
 #include "physconst.h"
 
 void TreePiece::kick(int iKickRung, double dDelta[MAXRUNG+1],
+		     int bClosing, int bNeedVPred, int bGasIsothermal,
+		     double dMaxEnergy, double duDelta[MAXRUNG+1],
+		     double gammam1, double dThermalCondSatCoeff,
+		     double dMultiPhaseMaxTime, double dMultiPhaseMinTemp,
+		     double dEvapCoeff, int nSmooth, const CkCallback& cb) {
+  kickParticles(iKickRung, dDelta, bClosing, bNeedVPred, bGasIsothermal,
+                dMaxEnergy, duDelta, gammam1, dThermalCondSatCoeff,
+                dMultiPhaseMaxTime, dMultiPhaseMinTemp, dEvapCoeff, nSmooth);
+  contribute(cb);
+}
+
+#ifdef HYPCOND
+/// The heat flux Q after a time dt of relaxing to the target -kappa grad u
+/// of p's last pressure pass in the time fTauCond, exact for that target:
+/// stable for any dt, and Q is the target where fTauCond << dt.  A Q that
+/// points up the temperature gradient starts again from zero.
+static inline Vector3D<double> relaxQCond(GravityParticle *p,
+                                          const Vector3D<double> &Q, double dt)
+{
+    const double f = p->fTauCond() > 0.0 ? exp(-dt/p->fTauCond()) : 0.0;
+    if (dot(Q, p->QCondTarget()) < 0.0) return (1.0 - f)*p->QCondTarget();
+    return p->QCondTarget() + f*(Q - p->QCondTarget());
+}
+#endif
+
+/// @brief The particle loop of kick()
+void TreePiece::kickParticles(int iKickRung, const double dDelta[MAXRUNG+1],
 		     int bClosing, // Are we at the end of a timestep
 		     int bNeedVPred, // do we need to update vpred
 		     int bGasIsothermal, // Isothermal EOS
              double dMaxEnergy, // Maximum internal energy of gas.
-		     double duDelta[MAXRUNG+1], // dts for energy
+		     const double duDelta[MAXRUNG+1], // dts for energy
              double gammam1, // Adiabatic index - 1
              double dThermalCondSatCoeff, //Saturated conduction coefficient
              double dMultiPhaseMaxTime, //Maximum time to stay multiphase
              double dMultiPhaseMinTemp, //Minimum temperature to stay multiphase
              double dEvapCoeff, //Thermal evaporation coefficient
-		     const CkCallback& cb) {
+             int nSmooth) { // CORRPARTITION: for the fBall of the closing kick
   // LBTurnInstrumentOff();
-  for(unsigned int i = 1; i <= myNumParticles; ++i) {
+  forRungRanges(iKickRung, [&](int iFirst, int iLast, GenericTreeNode *) {
+  for(int i = iFirst; i <= iLast; ++i) {
       GravityParticle *p = &myParticles[i];
       if(p->rung >= iKickRung) {
 
@@ -1474,11 +2206,23 @@ void TreePiece::kick(int iKickRung, double dDelta[MAXRUNG+1],
 		  glassDamping(p->vPred(), dDelta[p->rung], dGlassDamper);
 		  if(!bGasIsothermal) {
 #ifndef COOLING_NONE
+                      CkAssert(p->u() < LIGHTSPEED*LIGHTSPEED/dm->Cool->dErgPerGmUnit);
+                      CkAssert(p->uPred() < LIGHTSPEED*LIGHTSPEED/dm->Cool->dErgPerGmUnit);
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+                      {
+                              p->sErr() +=  log(1.0 + p->duErrDot()*duDelta[p->rung]/p->u());
+                              p->sErrPred() = p->sErr();
+                              p->u() += p->duErrDot()*duDelta[p->rung];
+			      p->uPred() = p->u();
+                      }
+#endif
 		      p->u() = p->u() + p->uDot()*duDelta[p->rung];
 		      if (p->u() < 0) {
 			  double uold = p->u() - p->uDot()*duDelta[p->rung];
 			  p->u() = uold*exp(p->uDot()*duDelta[p->rung]/uold);
 			  }
+                      CkAssert(p->u() < LIGHTSPEED*LIGHTSPEED/dm->Cool->dErgPerGmUnit);
+                      CkAssert(p->uPred() < LIGHTSPEED*LIGHTSPEED/dm->Cool->dErgPerGmUnit);
 #else /* COOLING_NONE */
 		      p->u() += p->PdV()*duDelta[p->rung];
 		      if (p->u() < 0) {
@@ -1599,6 +2343,31 @@ void TreePiece::kick(int iKickRung, double dDelta[MAXRUNG+1],
                   
 #endif
 		      }
+#ifdef CORRPARTITION
+      p->fDensity0() = densityStep(p->fDensity0(), p->fDivv_PdV(),
+                                   duDelta[p->rung]);
+      p->fDensity = p->fDensity0();
+      // fBall follows the new fDensity, as updatefBall() sets it: the
+      // timestep adjust and outputs read it before the next doSph()
+      p->fBall = corrPartitionBall(p->mass, p->fDensity, nSmooth);
+#endif
+#ifdef MHD
+      p->B() +=  p->BDot()*duDelta[p->rung];
+      p->BPred() = p->B();
+      p->BClean() +=  p->BCleanDot()*duDelta[p->rung];
+      p->BCleanPred() = p->BClean();
+#ifdef MHD_ENERGYDEBUG
+      p->eDebug() += p->eDebugRate()*duDelta[p->rung];
+#endif
+#endif
+#ifdef HYPCOND
+      p->QCond() = relaxQCond(p, p->QCond(), duDelta[p->rung]);
+      p->QCondPred() = p->QCond();
+#endif
+#ifdef SPIN
+     p->Lerr() += p->LerrDot()*duDelta[p->rung];
+     p->LerrPred() = p->Lerr();
+#endif
 #ifdef DIFFUSION
 		  p->fMetals() += p->fMetalsDot()*duDelta[p->rung];
 		  p->fMetalsPred() = p->fMetals();
@@ -1613,6 +2382,13 @@ void TreePiece::kick(int iKickRung, double dDelta[MAXRUNG+1],
 		  p->vPred() = p->velocity;
 		  if(!bGasIsothermal) {
 		      p->uPred() = p->u();
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+                      {
+                              p->sErrPred() = p->sErr();
+                              p->sErr()     +=  log(1.0 + p->duErrDot()*duDelta[p->rung]/p->u()); 
+                              p->u()        += p->duErrDot()*duDelta[p->rung];
+                      }
+#endif
 #ifndef COOLING_NONE
 		      p->u() += p->uDot()*duDelta[p->rung];
 		      if (p->u() < 0) {
@@ -1655,6 +2431,29 @@ void TreePiece::kick(int iKickRung, double dDelta[MAXRUNG+1],
 			  }
 #endif
 		      }
+#ifdef CORRPARTITION
+        // opening kick: save predicted density, advance fDensity0 forward
+        p->fDensity = p->fDensity0();
+        p->fDensity0() = densityStep(p->fDensity0(), p->fDivv_PdV(),
+                                     duDelta[p->rung]);
+#endif
+#ifdef MHD
+        p->BPred() = p->B();
+        p->B() +=  p->BDot()*duDelta[p->rung];
+        p->BCleanPred() = p->BClean();
+        p->BClean() +=  p->BCleanDot()*duDelta[p->rung];
+#ifdef MHD_ENERGYDEBUG
+        p->eDebug() += p->eDebugRate()*duDelta[p->rung];
+#endif
+#endif
+#ifdef HYPCOND
+        p->QCondPred() = p->QCond();
+        p->QCond() = relaxQCond(p, p->QCond(), duDelta[p->rung]);
+#endif
+#ifdef SPIN
+     p->LerrPred() = p->Lerr();
+     p->Lerr() += p->LerrDot()*duDelta[p->rung];
+#endif
 #ifdef DIFFUSION
 		  p->fMetalsPred() = p->fMetals();
 		  p->fMetals() += p->fMetalsDot()*duDelta[p->rung];
@@ -1675,20 +2474,26 @@ void TreePiece::kick(int iKickRung, double dDelta[MAXRUNG+1],
 	      }
 	  p->velocity += dDelta[p->rung]*p->treeAcceleration;
 	  glassDamping(p->velocity, dDelta[p->rung], dGlassDamper);
+#ifdef FDM
+	  if(TYPETest(p, TYPE_DARK))   // bFDMDiss energy (0 otherwise), dt as u
+	      p->fdmE += duDelta[p->rung]*p->fdmEDot;
+#endif
 	  }
       }
-  contribute(cb);
+  });
 }
 
 void TreePiece::initAccel(int iKickRung, const CkCallback& cb) 
 {
-    for(unsigned int i = 1; i <= myNumParticles; ++i) {
+    forRungRanges(iKickRung, [&](int iFirst, int iLast, GenericTreeNode *) {
+    for(int i = iFirst; i <= iLast; ++i) {
 	if(myParticles[i].rung >= iKickRung) {
 	    myParticles[i].treeAcceleration = 0;
 	    myParticles[i].potential = 0;
 	    myParticles[i].dtGrav = 0;
 	    }
 	}
+    });
 
     bBucketsInited = true;
     contribute(cb);
@@ -1711,10 +2516,10 @@ void TreePiece::distribLymanWerner(const CkCallback& cb)
  * @param bCollStep Check to see if particle rungs have already
  *                  been set by collider search
  * @param bEpsAccStep Use sqrt(eps/acc) timestepping
+ * @param bEpsAccH Gas: use h alone instead of min(h, eps) in it
  * @param bGravStep Use sqrt(r^3/GM) timestepping
  * @param bKepStep Use stepping based on peri distance to central star
  * @param bSphStep Use Courant condition
- * @param bViscosityLimitdt Use viscosity in Courant condition
  * @param dEta Factor to use in determing timestep
  * @param dEtaCourant Courant factor to use in determing timestep
  * @param dEtauDot Factor to use in uDot based timestep
@@ -1729,23 +2534,25 @@ void TreePiece::distribLymanWerner(const CkCallback& cb)
  * @param cb Callback function reduces currrent maximum rung
  */
 #ifdef COLLISION
-void TreePiece::adjust(int iKickRung, int bCollStep, int bEpsAccStep,
+void TreePiece::adjust(int iKickRung, int bCollStep, int bEpsAccStep, int bEpsAccH,
                int bGravStep, int bKepStep, int bSphStep,
-               int bViscosityLimitdt, double dEta, double dEtaCourant,
+               double dEta, double dEtaCourant,
                double dEtauDot, double dDiffCoeff, double dEtaDiffusion,
 		       double dDelta, double dAccFac,
 		       double dCosmoFac, double dhMinOverSoft,
                        double dResolveJeans,
+		       double dFDMDtFac,
 		       int bDoGas,
 		       const CkCallback& cb)
 #else
-void TreePiece::adjust(int iKickRung, int bEpsAccStep,
+void TreePiece::adjust(int iKickRung, int bEpsAccStep, int bEpsAccH,
                int bGravStep, int bSphStep,
-               int bViscosityLimitdt, double dEta, double dEtaCourant,
+               double dEta, double dEtaCourant,
                double dEtauDot, double dDiffCoeff, double dEtaDiffusion,
 		       double dDelta, double dAccFac,
 		       double dCosmoFac, double dhMinOverSoft,
                        double dResolveJeans,
+		       double dFDMDtFac,
 		       int bDoGas,
 		       const CkCallback& cb)
 #endif
@@ -1755,7 +2562,9 @@ void TreePiece::adjust(int iKickRung, int bEpsAccStep,
   int nMaxRung = 0;  // number of particles in maximum rung
   int iCurrMaxRungGas = 0;
   
-  for(unsigned int i = 1; i <= myNumParticles; ++i) {
+  forRungRanges(iKickRung, [&](int iFirst, int iLast, GenericTreeNode *node) {
+  int iMaxNewRung = 0;
+  for(int i = iFirst; i <= iLast; ++i) {
     GravityParticle *p = &myParticles[i];
     if (TYPETest(p, TYPE_DELETED)) continue;
 
@@ -1766,21 +2575,18 @@ void TreePiece::adjust(int iKickRung, int bEpsAccStep,
          CkMustAssert(p->soft > 0, "Cannot use bEpsAccStep with zero softening length particle\n");
 	  double acc = dAccFac*p->treeAcceleration.length();
 	  double dt;
-#ifdef EPSACCH
-	  // Set gas timestep based on SPH smoothing.
-	  if(bDoGas && p->isGas()) {
+	  // Set gas timestep based on SPH smoothing alone (bEpsAccH),
+	  // or on the smaller of SPH smoothing and gravity softening.
+	  if(bDoGas && p->isGas() && bEpsAccH) {
 	      dt = dEta*sqrt(0.5*p->fBall/acc);
 	      }
-#else
-	  // Set gas timestep based on gravity softening and SPH smoothing.
-	  if(bDoGas && p->isGas() && dhMinOverSoft < 1
+	  else if(bDoGas && p->isGas() && dhMinOverSoft < 1
 	     && p->fBall < 2.0*p->soft) {
 	      if(p->fBall > 2.0*dhMinOverSoft*p->soft)
 		  dt = dEta*sqrt(0.5*p->fBall/acc);
 	      else
 		  dt = dEta*sqrt(dhMinOverSoft*p->soft/acc);
 	      }
-#endif
 	  else
 	      dt = dEta*sqrt(p->soft/acc);
           dTGrav = dt;
@@ -1806,14 +2612,10 @@ void TreePiece::adjust(int iKickRung, int bEpsAccStep,
 	  dt = p->dtNew();
 	  p->dtNew() = FLT_MAX;
 #else	  
-	  if (p->mumax() > 0.0) {
-	      if (bViscosityLimitdt) 
-		  dt = dEtaCourant*dCosmoFac*(ph /(p->c() + 0.6*(p->c() + 2*p->BalsaraSwitch()*p->mumax())));
-	      else
-		  dt = dEtaCourant*dCosmoFac*(ph/(p->c() + 0.6*(p->c() + 2*p->mumax())));
-	      }
+	  if (p->mumax() > 0.0)
+	      dt = dEtaCourant*dCosmoFac*(ph/(p->vSig() + 0.6*(p->vSig() + 2*p->mumax())));
 	  else
-	      dt = dEtaCourant*dCosmoFac*(ph/(1.6*p->c()));
+	      dt = dEtaCourant*dCosmoFac*(ph/(1.6*p->vSig()));
 #endif
           dTCourant = dt;
 	  if(dt < dTIdeal)
@@ -1836,7 +2638,7 @@ void TreePiece::adjust(int iKickRung, int bEpsAccStep,
                                  // timestep.
                   dtExtrap = (dEtaCourant*dCosmoFac*2/1.6)
                       *sqrt(p->fBall*p->fBall*0.25
-                            /(4*(p->c()*p->c() + GAMMA_NONCOOL*uTotDot*dTIdeal)));
+                            /(4*(p->vSig()*p->vSig() + GAMMA_NONCOOL*uTotDot*dTIdeal)));
                   if (dtExtrap < dTIdeal) dTIdeal = dtExtrap;
               }
           }
@@ -1844,20 +2646,42 @@ void TreePiece::adjust(int iKickRung, int bEpsAccStep,
 
 	  if (dEtauDot > 0.0 && p->PdV() < 0.0) { /* Prevent rapid adiabatic cooling */
 	      assert(p->PoverRho2() > 0.0);
-	      // Use P/rho as internal energy estimate since "u" may
-	      // be driven to 0 with cooling.
+	      // The energy of the Jeans floor plus that of the gas, as in
+	      // gasoline: the floor keeps it positive when cooling drives
+	      // u to 0.
               double dPoverRhoJeans = PoverRhoFloorJeans(dResolveJeans, p);
-              double uEff = dPoverRhoJeans/(GAMMA_JEANS-1)
-                  + p->fDensity*p->PoverRho2();
+              double uEff = dPoverRhoJeans/(gammaJeans(p)-1) + p->u();
+#ifdef SUPERBUBBLE
+              uEff += p->massHot()/p->mass*(p->uHot() - p->u());
+#endif
 	      dt = dEtauDot*uEff/fabs(p->PdV());
 	      if (dt < dTIdeal) 
 		  dTIdeal = dt;
 	      }
           dTEdot = dt;
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+          /* The density is integrated from fDivv_PdV (rho div v): keep its
+           * change over one step below a quarter, as gasoline does. */
+          if (fabs(p->fDivv_PdV()) > 0.0) {
+              double dtRho = 0.25*p->fDensity/fabs(p->fDivv_PdV());
+              if (dtRho < dTIdeal) dTIdeal = dtRho;
+          }
+#endif
 #ifdef SUPERBUBBLE
     /* Prevent rapid overconduction */
     if (p->fThermalCond() > 0 || (p->diff() > 0 && dDiffCoeff > 0)) {
-        dt = dEtaDiffusion*ph*ph/(dDiffCoeff*p->diff() + p->fThermalCond()/p->fDensity);
+#ifdef HYPCOND
+        /* the direct part's kappa/rho; for the flux, h times its signal
+         * speed sqrt(kappa/(rho tau)) */
+        const double kappaDir = p->fThermalCondDir(dCosmoFac);
+        const double kappaFlux = p->fThermalCond() - kappaDir;
+        const double dCond = std::max(kappaDir/p->fDensity,
+            kappaFlux > 0.0 && p->fTauCond() > 0.0
+                ? ph*sqrt(kappaFlux/(p->fDensity*p->fTauCond())) : 0.0);
+#else
+        const double dCond = p->fThermalCond()/p->fDensity;
+#endif
+        dt = dEtaDiffusion*ph*ph/(dDiffCoeff*p->diff() + dCond);
         dTCond = dt;
         if (dt < dTIdeal) dTIdeal = dt;
     }
@@ -1872,6 +2696,11 @@ void TreePiece::adjust(int iKickRung, int bEpsAccStep,
           dTEdot = dt;
 #endif
 	  }
+      // FDM quantum pressure: omega = hbar k^2/2m, dt = dFDMDtFac h^2
+      if (dFDMDtFac > 0.0 && TYPETest(p, TYPE_DARK)) {
+          double dt = dFDMDtFac*0.25*p->fBall*p->fBall;
+          if (dt < dTIdeal) dTIdeal = dt;
+          }
 
 #ifdef COLLISION
       if (bCollStep) dTIdeal = RungToDt(dDelta, p->rung);
@@ -1905,12 +2734,15 @@ void TreePiece::adjust(int iKickRung, int bEpsAccStep,
 	  nMaxRung++;
       if(iNewRung > iCurrMaxRungGas && myParticles[i].isGas())
           iCurrMaxRungGas = iNewRung;
+      if(iNewRung > iMaxNewRung) iMaxNewRung = iNewRung;
       myParticles[i].rung = iNewRung;
 #ifdef NEED_DT
       myParticles[i].dt = dTIdeal;
 #endif
     }
   }
+  raiseRungBounds(node, iMaxNewRung);
+  });
   // Pack into array for reduction
   int64_t newcount[3];
   newcount[0] = iCurrMaxRung;
@@ -1920,14 +2752,42 @@ void TreePiece::adjust(int iKickRung, int bEpsAccStep,
 }
 
 void TreePiece::truncateRung(int iCurrMaxRung, const CkCallback& cb) {
-    for(unsigned int i = 1; i <= myNumParticles; ++i) {
+    truncateRungParticles(iCurrMaxRung);
+    contribute(cb);
+    }
+
+void TreePiece::truncateRungParticles(int iCurrMaxRung) {
+    forRungRanges(iCurrMaxRung + 1, [&](int iFirst, int iLast, GenericTreeNode *) {
+    for(int i = iFirst; i <= iLast; ++i) {
 	GravityParticle *p = &myParticles[i];
 	if(p->rung > iCurrMaxRung)
 	    p->rung--;
 	CkAssert(p->rung <= iCurrMaxRung);
 	}
-    contribute(cb);
+    });
     }
+
+/// @brief Set all particles to the same timestep, if appropriate
+///
+/// @param iCurrMaxRung The rung to set particle timesteps
+/// @param iKickRung    Timesteps can only be modified when being kicked
+/// @param cb           Callback when complete.
+///
+void TreePiece::SingleStep(int iCurrMaxRung, int iKickRung,
+                           const CkCallback &cb)
+{
+    for(unsigned int i = 1; i <= myNumParticles; ++i) {
+        GravityParticle *p = &myParticles[i];
+        if(p->rung >= iKickRung)
+            p->rung = iCurrMaxRung;
+        }
+    // The rungs went up: the bucket rung bounds as adjust() raises them
+    if(bRungBounds)
+        for(unsigned int j = 0; j < numBuckets; ++j)
+            raiseRungBounds(bucketList[j], iCurrMaxRung);
+    raiseRungBounds(NULL, iCurrMaxRung);
+    contribute(cb);
+}
 
 void TreePiece::rungStats(const CkCallback& cb) {
   int64_t nInRung[MAXRUNG+1];
@@ -1941,7 +2801,13 @@ void TreePiece::rungStats(const CkCallback& cb) {
 
 void TreePiece::countActive(int activeRung, const CkCallback& cb) {
   int64_t nActive[2];
+  countActiveParticles(activeRung, nActive);
+  contribute(2*sizeof(int64_t), nActive, CkReduction::sum_long, cb);
+}
 
+/// @brief Count the active particles (nActive[0]) and active gas
+/// (nActive[1]) of this piece, and keep the first count.
+void TreePiece::countActiveParticles(int activeRung, int64_t nActive[2]) {
   nActive[0] = nActive[1] = 0;
   if(activeRung == 0){
       nActive[0] = myNumParticles;
@@ -1951,7 +2817,8 @@ void TreePiece::countActive(int activeRung, const CkCallback& cb) {
       nActive[0] = myNumSPH + myNumStar;
   }
   else{
-      for(unsigned int i = 1; i <= myNumParticles; ++i) {
+      forRungRanges(activeRung, [&](int iFirst, int iLast, GenericTreeNode *) {
+      for(int i = iFirst; i <= iLast; ++i) {
           if(myParticles[i].rung >= activeRung) {
               nActive[0]++;
               if(TYPETest(&myParticles[i], TYPE_GAS)) {
@@ -1959,9 +2826,9 @@ void TreePiece::countActive(int activeRung, const CkCallback& cb) {
               }
           }
       }
+      });
   }
   myNumActiveParticles = nActive[0];
-  contribute(2*sizeof(int64_t), nActive, CkReduction::sum_long, cb);
 }
 
 void TreePiece::countType(int iType, const CkCallback& cb) {
@@ -1987,11 +2854,22 @@ void TreePiece::countType(int iType, const CkCallback& cb) {
 void TreePiece::emergencyAdjust(int iRung, double dDelta, double dDeltaThresh,
 				const CkCallback &cb)
 {
+    int nUn = emergencyAdjustParticles(iRung, dDelta, dDeltaThresh);
+    contribute(sizeof(nUn), &nUn, CkReduction::sum_int, cb);
+}
+
+/// @brief The particle loop of emergencyAdjust(); returns the number of
+/// adjusted particles.
+int TreePiece::emergencyAdjustParticles(int iRung, double dDelta,
+                                        double dDeltaThresh)
+{
 #ifdef DTADJUST
     CkAssert(dDeltaThresh < dDelta);
     int nUn = 0;        	// count of adjusted particles
 
-    for(unsigned int i = 1; i <= myNumParticles; ++i) {
+    forGasRanges([&](int iFirst, int iLast, GenericTreeNode *node) {
+      int iRaised = 0;
+      for(int i = iFirst; i <= iLast; ++i) {
         GravityParticle *p = &myParticles[i];
         if(p->isGas() && p->rung < iRung && p->dtNew() < dDeltaThresh) {
             nUn++;
@@ -2000,15 +2878,27 @@ void TreePiece::emergencyAdjust(int iRung, double dDelta, double dDeltaThresh,
             CkAssert(iTempRung > iRung);
             CkMustAssert(iTempRung <= MAXRUNG, "Timestep too small");
             p->rung = iTempRung;
+            if(iTempRung > iRaised) iRaised = iTempRung;
             /* UnKick -- revert to predicted values -- low order, non
                symplectic :( */  
 
             p->velocity = p->vPred();
-#ifndef COOLING_NONE
             p->u() = p->uPred();
 #ifdef SUPERBUBBLE
             p->uHot() = p->uHotPred();
 #endif
+#ifdef CORRPARTITION
+	p->fDensity0() = p->fDensity;
+#endif
+#ifdef MHD
+        p->B() = p->BPred();
+        p->BClean() = p->BCleanPred();
+#endif
+#ifdef HYPCOND
+        p->QCond() = p->QCondPred();
+#endif
+#ifdef SPIN
+	p->Lerr() = p->LerrPred();
 #endif
 #ifdef DIFFUSION
             p->fMetals() = p->fMetalsPred();
@@ -2017,9 +2907,12 @@ void TreePiece::emergencyAdjust(int iRung, double dDelta, double dDeltaThresh,
 #endif
             }
         }
-    contribute(sizeof(nUn), &nUn, CkReduction::sum_int, cb);
+      raiseRungBounds(node, iRaised);
+      });
+    return nUn;
 #else
     CkAbort("emergency adjust called without DTADJUST defined");
+    return 0;
 #endif
 }
 
@@ -2045,32 +2938,42 @@ void TreePiece::drift(double dDelta,  // time step in x containing
 				      // next drift?
                       double dMaxEnergy, // Maximum internal energy of gas.
 		      const CkCallback& cb) {
-  callback = cb;		// called by assignKeys()
-  deleteTree();
+  const DriftArgs d = {dDelta, dvDelta, duDelta, dMaxEnergy, bNeedVpred,
+                       bGasIsothermal, nGrowMass};
+  driftAll(d, NULL, -1, buildTree, cb);
+}
 
-  if(bucketReqs != NULL) {
-    delete[] bucketReqs;
-    bucketReqs = NULL;
-  }
-
-  boundingBox.reset();
+/// @brief Drift of particle p by d: its position, and the predicted
+/// values of gas.
+inline void TreePiece::driftParticle(GravityParticle *p, const DriftArgs &d)
+{
+  const double dDelta = d.dDelta;
+  const double dvDelta = d.dvDelta;
+  const double duDelta = d.duDelta;
+  const double dMaxEnergy = d.dMaxEnergy;
+  const int bNeedVpred = d.bNeedVPred;
+  const int bGasIsothermal = d.bGasIsothermal;
+  const int nGrowMass = d.nGrowMass;
   int bInBox = 1;
-
-  for(unsigned int i = 1; i <= myNumParticles; ++i) {
-      GravityParticle *p = &myParticles[i];
-      if (p->iOrder >= nGrowMass)
+      // Without grown masses every particle drifts (new particles have
+      // iOrder -1 only until addDelParticles() numbers them, before any
+      // drift), and iOrder lies on a cache line the drift needs nowhere else
+      if (nGrowMass == 0 || p->iOrder >= nGrowMass)
 	  p->position += dDelta*p->velocity;
       if(bPeriodic) {
+        // A deferred wrap (d.bDeferWrap) moves only the particles that are
+        // more than a quarter period beyond the edge of the box
+        const double fEdge = d.bDeferWrap ? 0.75 : 0.5;
         for(int j = 0; j < 3; j++) {
-          if(p->position[j] >= 0.5*fPeriod[j]){
+          if(p->position[j] >= fEdge*fPeriod[j]){
             p->position[j] -= fPeriod[j];
           }
-          if(p->position[j] < -0.5*fPeriod[j]){
+          if(p->position[j] < -fEdge*fPeriod[j]){
             p->position[j] += fPeriod[j];
           }
 
-          bool a = (p->position[j] >= -0.5*fPeriod[j]);
-          bool b = (p->position[j] < 0.5*fPeriod[j]);
+          bool a = (p->position[j] >= -fEdge*fPeriod[j]);
+          bool b = (p->position[j] < fEdge*fPeriod[j]);
 
           // Sanity Checks
           bInBox = bInBox && a; 
@@ -2081,7 +2984,6 @@ void TreePiece::drift(double dDelta,  // time step in x containing
           CkAbort("binbox failed\n");
         }
       }
-      boundingBox.grow(p->position);
 
 #ifdef COLLISION
       if (TYPETest(p, TYPE_DARK)) {
@@ -2093,6 +2995,10 @@ void TreePiece::drift(double dDelta,  // time step in x containing
 	  p->vPred() += dvDelta*p->treeAcceleration;
 	  glassDamping(p->vPred(), dvDelta, dGlassDamper);
 	  if(!bGasIsothermal) {
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+              p->sErrPred() += log(1.0 + p->duErrDot()*duDelta / p->uPred());
+              p->uPred()    += p->duErrDot()*duDelta;
+#endif
 #ifndef COOLING_NONE
 	      p->uPred() += p->uDot()*duDelta;
 	      if (p->uPred() < 0) {
@@ -2136,21 +3042,369 @@ void TreePiece::drift(double dDelta,  // time step in x containing
               if(bGasCooling)
                   CkAssert(p->uPred() < LIGHTSPEED*LIGHTSPEED/dm->Cool->dErgPerGmUnit);
 #endif
-	      }
+	  }
+#if defined(CORRPARTITION) || defined(DRIFTDENSITY)
+      p->fDensity = densityStep(p->fDensity, p->fDivv_PdV(), duDelta);
+#endif
+#ifdef MHD
+      p->BPred() += p->BDot()*duDelta;
+      p->BCleanPred() += p->BCleanDot()*duDelta;
+#endif
+#ifdef HYPCOND
+      p->QCondPred() = relaxQCond(p, p->QCondPred(), duDelta);
+#endif
+#ifdef SPIN
+p->LerrPred() += p->LerrDot()*duDelta;
+#endif
 #ifdef DIFFUSION
 	  p->fMetalsPred() += p->fMetalsDot()*duDelta;
 	  p->fMFracOxygenPred() += p->fMFracOxygenDot()*duDelta;
 	  p->fMFracIronPred() += p->fMFracIronDot()*duDelta;
 #endif /* DIFFUSION */
 	  }
+}
+
+/// @brief The particle loop of drift(): every particle by d, after dFirst
+/// (not NULL) except the gas on rungs >= iHalfRung.  Then the tree build
+/// (buildTree), else cb.
+/// buildTree: 0 no tree build follows; 1 keys from the reduced bounding
+/// box (assignKeys()), then cb; 2 the bounding box is reduced to cb and
+/// the keys are left to Main (TreePiece::boundingBox, the box of the keys,
+/// is kept); 3 as 2, but an Oct-tree piece leaves the drift to the tree
+/// build (or driftDeferred()).
+/// @brief The particles iFirst..iLast of driftAll(): drift, their box and
+/// highest rung (grown into box and iMaxRung).
+void TreePiece::driftRange(int iFirst, int iLast, const DriftArgs &d,
+                           const DriftArgs *dFirst, int iHalfRung,
+                           OrientedBox<float> &box, int &iMaxRung)
+{
+  // With the gas pressure (d.bPressure) in blocks, which it finds in the
+  // cache
+  const int nBlock = d.bPressure ? 64 : iLast - iFirst + 1;
+  for(int iBlock = iFirst; iBlock <= iLast; iBlock += nBlock) {
+  const int iBlockLast = std::min(iBlock + nBlock - 1, iLast);
+  for(int i = iBlock; i <= iBlockLast; ++i) {
+      GravityParticle *p = &myParticles[i];
+      if (p->rung > iMaxRung)
+	  iMaxRung = p->rung;
+      if(dFirst != NULL && !(p->rung >= iHalfRung && TYPETest(p, TYPE_GAS)))
+          driftParticle(p, *dFirst);
+      driftParticle(p, d);
+#ifdef CORR_NO_DENSITY_PASS
+      // The end of the last SPH step for the gas that was no centre of its
+      // passes (not flagged; no kick has changed its fBall since): the
+      // fBallMax that the closing ballMax would give it.  Then the all-gas
+      // part of corrStartSph() for the SPH step after this drift: the
+      // partition iterations start from the drifted fDensity and fBall
+      // follows it.
+      if(d.dBallMaxFac > 0.0 && TYPETest(p, TYPE_GAS)) {
+          if(TYPETest(p, TYPE_NbrOfACTIVE))
+              TYPEReset(p, TYPE_NbrOfACTIVE);
+          else {
+#ifdef CORR_LIST_CHECK
+              // corrStartSph() of the check build has set it
+              if(p->fBallMax() != p->fBall*d.dBallMaxFac)
+                  CkAbort("CORR_LIST_CHECK: fBallMax of unflagged gas at the drift is not fBall*dBallMaxFac");
+#endif
+              p->fBallMax() = p->fBall*d.dBallMaxFac;
+              }
+          if(d.nSmoothCorr > 0) {
+              p->fDensityQ() = p->fDensity;
+              p->fBall = corrPartitionBall(p->mass, p->fDensity,
+                                           d.nSmoothCorr);
+              }
+          }
+#endif
+      if(bPeriodic && d.bDeferWrap) {
+          // the box of the keys: the positions that assignKeysBox() wraps
+          Vector3D<cosmoType> r = p->position;
+          wrapIntoBox(r);
+          box.grow(r);
+          }
+      else
+          box.grow(p->position);
       }
-  CkMustAssert(bInBox, "binbox2 failed\n");
+  if(d.bPressure)
+      gasPressureRange(iBlock, iBlockLast, d.press);
+  }
+}
+
+/// Arguments of driftCkLoopChunk(): chunk k drifts its share of the
+/// particles into box[k] and iMaxRung[k].
+struct DriftLoopData {
+    TreePiece *tp;
+    const DriftArgs *d;
+    const DriftArgs *dFirst;
+    int iHalfRung;
+    int nPart;
+    int nChunk;
+    OrientedBox<float> *box;
+    int *iMaxRung;
+};
+
+static void driftCkLoopChunk(int start, int end, void *result, int pnum,
+                             void *param)
+{
+    DriftLoopData *dl = (DriftLoopData *)param;
+    double tStart = CkWallTimer();
+    for(int k = start; k <= end; k++) {
+        const int iFirst = 1 + (int)((int64_t)dl->nPart*k/dl->nChunk);
+        const int iLast = (int)((int64_t)dl->nPart*(k + 1)/dl->nChunk);
+        dl->tp->driftRange(iFirst, iLast, *dl->d, dl->dFirst, dl->iHalfRung,
+                           dl->box[k], dl->iMaxRung[k]);
+        }
+    *(double *)result = CkWallTimer() - tStart;
+}
+
+void TreePiece::driftAll(const DriftArgs &d, const DriftArgs *dFirst,
+                         int iHalfRung, int buildTree, const CkCallback& cb)
+{
+  callback = cb;		// called by assignKeys()
+  deleteTree();
+
+  if(bucketReqs != NULL) {
+    delete[] bucketReqs;
+    bucketReqs = NULL;
+  }
+
+  // 3: Main will likely keep the keys, and the local tree build drifts
+  // each bucket, or Main runs driftDeferred() before it assigns new ones
+  // (an empty message tells it)
+  if(buildTree == 3 && useTree == Binary_Oct) {
+    bDriftPending = true;
+    driftPend = d;
+    bDriftPendingFirst = (dFirst != NULL);
+    if(dFirst != NULL)
+      driftPendFirst = *dFirst;
+    iDriftPendHalfRung = iHalfRung;
+    nDriftPendDone = 0;
+    contribute(cb);
+    return;
+  }
+
+  OrientedBox<float> box;
+  box.reset();
+  int iMaxRung = 0;
+  driftSweep(d, dFirst, iHalfRung, box, iMaxRung);
+#ifndef COLLISION
+  iRungBound = iMaxRung;
+#endif
+  if(buildTree >= 2) {
+    contribute(sizeof(OrientedBox<float>), &box, growOrientedBox_float, cb);
+    return;
+  }
+  boundingBox = box;
   if(buildTree)
     contribute(sizeof(OrientedBox<float>), &boundingBox,
       	       growOrientedBox_float,
       	       CkCallback(CkIndex_TreePiece::assignKeys(0), pieces));
   else
     contribute(cb);
+}
+
+/// @brief The particle sweep of driftAll(): every particle by d (after
+/// dFirst on rungs >= iHalfRung), the box of the new positions and the
+/// highest rung.
+void TreePiece::driftSweep(const DriftArgs &d, const DriftArgs *dFirst,
+                           int iHalfRung, OrientedBox<float> &box,
+                           int &iMaxRung)
+{
+  sweepBegin();
+  // When other PEs of the process have finished the drift of their
+  // pieces, they take chunks of this piece: one chunk per helper and this
+  // PE, at least 512 particles each.  Each particle is independent and
+  // the box and highest rung do not depend on the order, so the result is
+  // the same.
+  const int nChunk = bUseCkLoopPar
+      ? std::min(std::min(nOtherIdlePes() + 1, 64), (int)myNumParticles/512)
+      : 1;
+  if(nChunk >= 2) {
+      std::vector<OrientedBox<float> > boxes(nChunk);
+      std::vector<int> rungs(nChunk, 0);
+      for(int k = 0; k < nChunk; k++)
+          boxes[k].reset();
+      DriftLoopData dl = {this, &d, dFirst, iHalfRung, (int)myNumParticles,
+                          nChunk, boxes.data(), rungs.data()};
+      // The load balancer gets the CPU time of all chunks
+      double timeBefore = getObjTime();
+      double timeLoop;
+      LBTurnInstrumentOff();
+      CkLoop_Parallelize(driftCkLoopChunk, 1, &dl, nChunk, 0, nChunk - 1, 1,
+                         &timeLoop, CKLOOP_DOUBLE_SUM);
+      setObjTime(timeBefore + timeLoop);
+      LBTurnInstrumentOn();
+      for(int k = 0; k < nChunk; k++) {
+          box.grow(boxes[k]);
+          if(rungs[k] > iMaxRung)
+              iMaxRung = rungs[k];
+          }
+      }
+  else if(myNumParticles > 0)
+      driftRange(1, myNumParticles, d, dFirst, iHalfRung, box, iMaxRung);
+  sweepDone();
+}
+
+/// @brief The drift that driftAll() left to the tree build, for a substep
+/// that assigns new keys after all: the box of the drifted particles to cb.
+void TreePiece::driftDeferred(const CkCallback &cb)
+{
+  CkAssert(bDriftPending);
+  bDriftPending = false;
+  OrientedBox<float> box;
+  box.reset();
+  int iMaxRung = 0;
+  driftSweep(driftPend, bDriftPendingFirst ? &driftPendFirst : NULL,
+             iDriftPendHalfRung, box, iMaxRung);
+#ifndef COLLISION
+  iRungBound = iMaxRung;
+#endif
+  contribute(sizeof(OrientedBox<float>), &box, growOrientedBox_float, cb);
+}
+
+/// @brief The pending drift of the particles [iFirst, iLast] of one bucket,
+/// by the local tree builder just before the bucket's box and moments.
+void TreePiece::driftPendingBucket(int iFirst, int iLast)
+{
+  OrientedBox<float> box;
+  int iMaxRung = 0;
+  driftRange(iFirst, iLast, driftPend,
+             bDriftPendingFirst ? &driftPendFirst : NULL, iDriftPendHalfRung,
+             box, iMaxRung);
+  nDriftPendDone += iLast - iFirst + 1;
+}
+
+/// @brief After the local tree build: its buckets drifted every particle.
+void TreePiece::driftPendingDone()
+{
+  if(!bDriftPending)
+    return;
+  CkMustAssert(nDriftPendDone == (int)myNumParticles,
+               "tree build did not drift every particle");
+  bDriftPending = false;
+}
+
+/// @brief The first half of the drift of a substep with gas: only the gas
+/// on rungs >= iHalfRung, which the uDot at the half step updates.  The
+/// tree and its bucket rungs stay for that uDot; driftAll() moves the other
+/// particles by both halves in one sweep.
+void TreePiece::driftHalfGas(const DriftArgs &d, int iHalfRung)
+{
+  forRungRanges(iHalfRung, [&](int iFirst, int iLast, GenericTreeNode *) {
+    for(int i = iFirst; i <= iLast; ++i) {
+      GravityParticle *p = &myParticles[i];
+      if(p->rung >= iHalfRung && TYPETest(p, TYPE_GAS))
+          driftParticle(p, d);
+    }
+  });
+}
+
+/// @brief From a closing kick to the next substep's adjust, the particle
+/// updates of a piece without the broadcasts in between: closing kick,
+/// uDot of the rung below (uDotA.activeRung >= 0), finishNodeCache,
+/// emergency adjust (iEmergRung > 0; count to cbEmerg on the shadow array)
+/// and adjust (to cbAdjust).  Each step only touches this piece's
+/// particles, so the result is that of the separate broadcasts.
+void TreePiece::closeSubstep(const KickArgs &kickA, const UDotArgs &uDotA,
+                             const CoolTimeArgs &cool, int iEmergRung,
+                             double dEmergDelta, double dEmergThresh,
+                             const AdjustArgs &adjA, const CkCallback &cbAdjust,
+                             const CkCallback &cbEmerg)
+{
+    kickParticles(kickA.iKickRung, kickA.dKickFac, kickA.bClosing,
+                  kickA.bNeedVPred, kickA.bGasIsothermal, kickA.dMaxEnergy,
+                  kickA.duKick, kickA.gammam1, kickA.dThermalCondSatCoeff,
+                  kickA.dMultiPhaseMaxTime, kickA.dMultiPhaseMinTemp,
+                  kickA.dEvapCoeff, kickA.nSmooth);
+    // The rest, after the uDot
+    auto rest = [=]() {
+        finishNodeCacheLocal();
+        if(iEmergRung > 0) {
+            int nUn = emergencyAdjustParticles(iEmergRung, dEmergDelta,
+                                               dEmergThresh);
+            // Moved up, inactive gas joins the opening uDot: the list of the
+            // closing uDot may not hold it
+            if(nUn > 0)
+                uDotCandRung = -1;
+            smoothProxy[thisIndex].ckLocal()->contribute(sizeof(nUn), &nUn,
+                CkReduction::sum_int, cbEmerg);
+        }
+#ifdef COLLISION
+        CkAbort("closeSubstep: not with collisions");
+#else
+        adjust(adjA.iKickRung, adjA.bEpsAccStep, adjA.bEpsAccH, adjA.bGravStep,
+               adjA.bSphStep, adjA.dEta, adjA.dEtaCourant,
+               adjA.dEtauDot, adjA.dDiffCoeff, adjA.dEtaDiffusion, adjA.dDelta,
+               adjA.dAccFac, adjA.dCosmoFac, adjA.dhMinOverSoft,
+               adjA.dResolveJeans, adjA.dFDMDtFac, adjA.bDoGas, cbAdjust);
+#endif
+    };
+    if(uDotA.activeRung >= 0) {
+        dm->coolingSetTimeGen(cool.iGen, cool.z, cool.dTime);
+        if(!updateuDotParticles(uDotA.activeRung, uDotA.duDelta,
+                                uDotA.dStartTime, uDotA.bCool,
+                                uDotA.bUpdateState, uDotA.bAll, uDotA.gammam1,
+                                uDotA.dResolveJeans, uDotA.bCkLoop, -1, rest))
+            return;
+    }
+    rest();
+}
+
+/// @brief From the truncation of the top rung to a drift, the particle
+/// updates of a piece without the broadcasts in between: truncation
+/// (iTruncRung >= 0), uDot (uDotA.activeRung >= 0), kick (bKick), the
+/// count of the particles active on rung iCountRung (>= 0; to cbCount on
+/// the shadow array) and the drift (to cb, through assignKeys() when
+/// bBuildTree).  Each step only touches this piece's particles, so the
+/// result is that of the separate broadcasts.  The drift is by driftA
+/// (iHalf 0), or one half of a substep with gas: the first (iHalf 1) only
+/// moves the gas on rungs >= iHalfRung by driftA (driftHalfGas()), the
+/// second (iHalf 2) moves that gas by driftB and the other particles by
+/// driftA then driftB, as two drifts would.
+void TreePiece::openSubstep(int iTruncRung, const CoolTimeArgs &cool,
+                            const UDotArgs &uDotA, int bKick,
+                            const KickArgs &kickA, const DriftArgs &driftA,
+                            int iHalf, int iHalfRung, const DriftArgs &driftB,
+                            int bBuildTree, int iCountRung,
+                            const CkCallback &cb, const CkCallback &cbCount)
+{
+    if(iTruncRung >= 0)
+        truncateRungParticles(iTruncRung);
+    // The rest, after the uDot
+    auto rest = [=]() {
+        if(bKick)
+            kickParticles(kickA.iKickRung, kickA.dKickFac, kickA.bClosing,
+                          kickA.bNeedVPred, kickA.bGasIsothermal,
+                          kickA.dMaxEnergy, kickA.duKick, kickA.gammam1,
+                          kickA.dThermalCondSatCoeff, kickA.dMultiPhaseMaxTime,
+                          kickA.dMultiPhaseMinTemp, kickA.dEvapCoeff,
+                          kickA.nSmooth);
+        if(iCountRung >= 0) {
+            int64_t nActive[2];
+            countActiveParticles(iCountRung, nActive);
+            smoothProxy[thisIndex].ckLocal()->contribute(2*sizeof(int64_t),
+                nActive, CkReduction::sum_long, cbCount);
+        }
+        if(bBuildTree)  // the last uDot of the substep is done
+            uDotCandRung = -1;
+        if(iHalf == 1) {
+            CkAssert(!bBuildTree);
+            driftHalfGas(driftA, iHalfRung);
+            contribute(cb);
+        }
+        else if(iHalf == 2)
+            driftAll(driftB, &driftA, iHalfRung, bBuildTree, cb);
+        else
+            driftAll(driftA, NULL, -1, bBuildTree, cb);
+    };
+    if(uDotA.activeRung >= 0) {
+        dm->coolingSetTimeGen(cool.iGen, cool.z, cool.dTime);
+        if(!updateuDotParticles(uDotA.activeRung, uDotA.duDelta,
+                                uDotA.dStartTime, uDotA.bCool,
+                                uDotA.bUpdateState, uDotA.bAll, uDotA.gammam1,
+                                uDotA.dResolveJeans, uDotA.bCkLoop, -1, rest))
+            return;
+    }
+    rest();
 }
 
 /// @brief  Adjust particlePointer attribute of all the nodes in the
@@ -2177,6 +3431,7 @@ void TreePiece::adjustTreePointers(GenericTreeNode *node,
 
 void TreePiece::newParticle(GravityParticle *p)
 {
+    clearRungBounds();  // the new particle is in no bucket
     // N.B. there are 2 boundary particles
     if(myNumParticles + 2 >= nStore) {
         int nTmpStore = (int) ((nStore + 1)*(1.0 + dExtraStore));
@@ -2255,6 +3510,7 @@ void TreePiece::newParticle(GravityParticle *p)
  */
 void TreePiece::colNParts(const CkCallback &cb)
 {
+    clearRungBounds();  // the particles move
     CountSetPart counts;
     counts.index = thisIndex;
     counts.nAddGas = 0;
@@ -2322,9 +3578,9 @@ void TreePiece::newOrder(const NewMaxOrder *nStarts, const int n, int bUseStoch,
 	GravityParticle *p = &myParticles[i];
 	boundingBox.grow(p->position);
 	if(p->iOrder == -1) {
-	    if (p->isGas()) 
+	    if (p->isGas())
 		p->iOrder = nStartSPH++;
-	    else if (p->isDark()) 
+	    else if (p->isDark())
 		p->iOrder = nStartDark++;
 	    else {
 		/* Also record iOrder in the starLog table. */
@@ -2345,6 +3601,7 @@ void TreePiece::newOrder(const NewMaxOrder *nStarts, const int n, int bUseStoch,
 	    }
 	}
     iSeTab.clear();
+
     callback = cb;		// called by assignKeys()
     // get the new particles into key order
     contribute(sizeof(OrientedBox<float>), &boundingBox,
@@ -2647,6 +3904,14 @@ void TreePiece::buildTree(int bucketSize, const CkCallback& cb)
   callback = cb;
   myTreeParticles = myNumParticles;
 
+  if (dm == NULL)
+    dm = (DataManager*)CkLocalNodeBranch(dataManagerID);
+#ifdef MERGE_REMOTE_REQUESTS
+  // Pieces with particles build their local tree in
+  // mergeNonLocalRequestsDone()
+  dm->momentsServerStart(thisIndex,
+      (useTree == Binary_Oct && myNumParticles > 0) ? this : NULL);
+#endif
   deleteTree();
   if(bucketReqs != NULL) {
     delete[] bucketReqs;
@@ -2681,8 +3946,7 @@ void TreePiece::buildTree(int bucketSize, const CkCallback& cb)
       int myPlace;
       if (dm == NULL)
         dm = (DataManager*)CkLocalNodeBranch(dataManagerID);
-      myPlace = find(dm->responsibleIndex.begin(), dm->responsibleIndex.end(),
-          thisIndex) - dm->responsibleIndex.begin();
+      myPlace = dm->placeOf(thisIndex);
       if (myPlace == dm->responsibleIndex.size()) { // outside range
                                                     // of used TreePieces
           contribute(0, NULL, CkReduction::nop,
@@ -2733,8 +3997,7 @@ void TreePiece::recvBoundary(SFC::Key key, NborDir dir) {
     int myPlace;
     if (dm == NULL)
       dm = (DataManager*)CkLocalNodeBranch(dataManagerID);
-    myPlace = find(dm->responsibleIndex.begin(), dm->responsibleIndex.end(),
-        thisIndex) - dm->responsibleIndex.begin();
+    myPlace = dm->placeOf(thisIndex);
     if (myPlace == dm->responsibleIndex.size()) {
       myPlace = -2;
       return;
@@ -2793,6 +4056,8 @@ void TreePiece::startORBTreeBuild(CkReductionMsg* m){
 
   if (myNumParticles == 0) {
     // No particle assigned to this TreePiece
+    numBuckets = 0;
+    bucketList.clear();
 #ifdef PUSH_GRAVITY
     if(doMerge){
 #endif
@@ -2814,7 +4079,7 @@ void TreePiece::startORBTreeBuild(CkReductionMsg* m){
   compFuncPtr[1]= &comp_dim1;
   compFuncPtr[2]= &comp_dim2;
 
-  pTreeNodes = new NodePool();
+  pTreeNodes = takeNodePool();
   root = pTreeNodes->alloc_one(1, numTreePieces>1?Tree::Boundary:Tree::Internal,
 			       0, myNumParticles+1, 0);
 
@@ -2856,7 +4121,8 @@ void TreePiece::startORBTreeBuild(CkReductionMsg* m){
           CkEntryOptions opts;
           opts.setPriority((unsigned int) -100000000);
 	  streamingProxy[(*l)[i]].receiveRemoteMoments(nodeKey, node->getType(),
-      node->firstParticle, node->particleCount, thisIndex, node->moments,
+      node->firstParticle, node->particleCount, thisIndex, CkMyNode(),
+              node->moments,
               node->boundingBox, node->bndBoxBall, node->iParticleTypes,
               node->nSPH, &opts);
     }
@@ -3038,6 +4304,9 @@ void TreePiece::startOctTreeBuild(CkReductionMsg* m) {
   }
   
   if (myNumParticles == 0) {
+    bDriftPending = false;      // nothing to drift
+    numBuckets = 0;
+    bucketList.clear();
 #ifdef PUSH_GRAVITY
     if(doMerge){
 #endif
@@ -3058,7 +4327,7 @@ void TreePiece::startOctTreeBuild(CkReductionMsg* m) {
   // The boundary particles are set to the splitters of the
   // neighboring pieces, i.e. the nearest particles that are not in
   // this treepiece.
-  myPlace = find(dm->responsibleIndex.begin(), dm->responsibleIndex.end(), thisIndex) - dm->responsibleIndex.begin();
+  myPlace = dm->placeOf(thisIndex);
   if(myPlace == 0)
     myParticles[0].key = firstPossibleKey;
 
@@ -3068,10 +4337,16 @@ void TreePiece::startOctTreeBuild(CkReductionMsg* m) {
   CkAssert(myParticles[1].key >= myParticles[0].key);
   CkAssert(myParticles[myNumParticles + 1].key >= myParticles[myNumParticles].key);
 
+  // The splits of the last build, if the keys and order were kept since
+  splitHints.next = 0;
+  splitHints.bReplay = bKeysKept && !splitHints.split.empty();
+  if(!splitHints.bReplay) splitHints.split.clear();
+  bKeysKept = false;
+
   // create the root of the global tree
   switch (useTree) {
   case Binary_Oct:
-    pTreeNodes = new NodePool;
+    pTreeNodes = takeNodePool();
     root = pTreeNodes->alloc_one(1, numTreePieces>1?Tree::Boundary:Tree::Internal, 0, myNumParticles+1, 0);
     root->particlePointer = &myParticles[1];
     break;
@@ -3112,6 +4387,8 @@ void TreePiece::startOctTreeBuild(CkReductionMsg* m) {
         // 2. Next, merge these top-level trees, causing requests
         // to be sent out to the owners of the remote moments required
         // on this PE.
+        dm->procMomentsEnter();
+        bProcMoments = true;
         peTreeMergerProxy.ckLocalBranch()->mergeNonLocalRequests(root,this);
 
         // 3. Then, construct the treepiece-local portions of the tree
@@ -3132,6 +4409,7 @@ void TreePiece::startOctTreeBuild(CkReductionMsg* m) {
         // Then construct the local parts of the tree
         LocalTreeBuilder w2(this);
         traversal.dft(root,&w2,0);
+        driftPendingDone();
 #else
         /*
          * This should not happen since the tree build type is guaranteed to be specified
@@ -3167,10 +4445,45 @@ void TreePiece::sendRequestForNonLocalMoments(GenericTreeNode *pickedNode){
     // request moments in such a way that if I am a piece with a
     // higher index, I request from a higher indexed treepiece.
     pickedNode->remoteIndex = getResponsibleIndex(first,last);
-    // request the remote chare to fill this node with the Moments
+    // Pieces on the other PEs of this process may need the same node:
+    // only the first one asks the owner, and passes the reply on.
+    const NodeKey key = pickedNode->getKey();
+    DataManager::ProcMoments m;
     CkEntryOptions opts;
-    opts.setPriority((unsigned int) -110000000);
-    treeProxy[pickedNode->remoteIndex].requestRemoteMoments(pickedNode->getKey(), thisIndex, &opts);
+    switch(dm->procMomentsRequest(key, thisIndex, m)) {
+    case PROC_MOMENTS_SEND:
+      // request the remote chare to fill this node with the Moments
+      procMomentsAsked.insert(key);
+      opts.setPriority((unsigned int) -110000000);
+      {
+        // Any PE of the owner's process can answer once the owner's local
+        // tree is built (DataManager::requestRemoteMomentsNode).  The
+        // owner's process is known from its earlier replies, else from
+        // the location cache.
+        int node = dm->nodeOfOwner(pickedNode->remoteIndex);
+        if(node < 0) {
+          const int pe = treeProxy.ckLocMgr()->whichPe(
+              CkArrayIndex1D(pickedNode->remoteIndex));
+          if(pe >= 0) node = CkNodeOf(pe);
+        }
+        const int sender = thisIndex;
+        if(node >= 0)
+          dMProxy[node].requestRemoteMomentsNode(1, &key,
+              pickedNode->remoteIndex, &sender, &opts);
+        else
+          treeProxy[pickedNode->remoteIndex].requestRemoteMoments(key,
+              thisIndex, &opts);
+      }
+      break;
+    case PROC_MOMENTS_READY:
+      opts.setPriority((unsigned int) -100000000);
+      streamingProxy[thisIndex].receiveRemoteMoments(key, m.type,
+        m.firstParticle, m.numParticles, m.remIdx, -1, m.moments, m.box,
+        m.boxBall, m.iParticleTypes, m.nSPH, &opts);
+      break;
+    default:   // PROC_MOMENTS_WAIT: the piece that asked passes it on
+      break;
+    }
   }
 }
 
@@ -3190,7 +4503,8 @@ void TreePiece::processRemoteRequestsForMoments(){
           CkEntryOptions opts;
           opts.setPriority((unsigned int) -100000000);
 	  streamingProxy[(*l)[i]].receiveRemoteMoments(nodeKey, node->getType(),
-      node->firstParticle, node->particleCount, thisIndex, node->moments,
+      node->firstParticle, node->particleCount, thisIndex, CkMyNode(),
+      node->moments,
       node->boundingBox, node->bndBoxBall, node->iParticleTypes,
               node->nSPH, &opts);
       }
@@ -3221,7 +4535,19 @@ void TreePiece::mergeNonLocalRequestsDone(){
   LocalTreeTraversal traversal;
   LocalTreeBuilder localTreeBuilder(this);
   traversal.dft(root,&localTreeBuilder,0);
+  driftPendingDone();
   localTreeBuildComplete = true;
+#ifndef COLLISION
+  // The buckets cover all particles: their rungs and types bound those of
+  // the particles (collisions change rungs everywhere: no bounds there).
+  iRungBound = 0;
+  for(unsigned int j = 0; j < numBuckets; ++j)
+      if(bucketList[j]->rungs > iRungBound)
+          iRungBound = bucketList[j]->rungs;
+  bRungBounds = true;
+  bBucketTypes = true;
+#endif
+  dm->momentsServerBuilt(thisIndex);
 
   // at this point, I might have completed building
   // the entire tree, since:
@@ -3320,6 +4646,12 @@ bool TreePiece::sendFillReqNodeWhenNull(CkCacheRequestMsg<KeyType> *msg) {
                    getResponsibleIndex(last, last));
     }
     int iResp = getResponsibleIndex(first, last);
+    if(myPlace < 0) {
+        // I hold no domain (no entry in responsibleIndex), so every owner
+        // of this key is another piece.
+        treeProxy[iResp].fillRequestNode(msg);
+        return true;
+    }
     // Handle the case where the chosen "owner" happens to be empty.
     if(getResponsibleIndex(last, last) == thisIndex)
         iResp = getResponsibleIndex(first, first);
@@ -3350,14 +4682,14 @@ bool TreePiece::sendFillReqNodeWhenNull(CkCacheRequestMsg<KeyType> *msg) {
   // If the firstkey of the requested key is greater than the last particle key,
   // then this node may be with the right neighbor
   if (myParticles[myNumParticles].key < firstKey
-      && thisIndex < numTreePieces-1) {
+      && myPlace < (int)dm->responsibleIndex.size()-1) {
       int iNextIndex = dm->responsibleIndex[myPlace + 1];
       treeProxy[iNextIndex].fillRequestNode(msg);
       return true;
   }
   // If the lastkey of the requested key is less than the first particle key,
   // then this node may be with the left neighbor
-  else if (myParticles[1].key > lastKey && thisIndex > 0) {
+  else if (myParticles[1].key > lastKey && myPlace > 0) {
       int iPrevIndex = dm->responsibleIndex[myPlace - 1];
       treeProxy[iPrevIndex].fillRequestNode(msg);
       return true;
@@ -3377,7 +4709,8 @@ void TreePiece::requestRemoteMoments(const Tree::NodeKey key, int sender) {
       CkEntryOptions opts;
       opts.setPriority((unsigned int) -100000000);
       streamingProxy[sender].receiveRemoteMoments(key, node->getType(),
-        node->firstParticle, node->particleCount, thisIndex, node->moments,
+        node->firstParticle, node->particleCount, thisIndex, CkMyNode(),
+        node->moments,
         node->boundingBox, node->bndBoxBall, node->iParticleTypes,
           node->nSPH, &opts);
       return;
@@ -3417,10 +4750,10 @@ void TreePiece::requestRemoteMoments(const Tree::NodeKey key, int sender) {
   lastKey -= 1;
 
   if (myParticles[myNumParticles].key < firstKey
-      && thisIndex < numTreePieces-1) {
+      && myPlace < (int)dm->responsibleIndex.size()-1) {
       int iNextIndex = dm->responsibleIndex[myPlace + 1];
       streamingProxy[iNextIndex].requestRemoteMoments(key, sender);
-  } else if (myParticles[1].key > lastKey && thisIndex > 0) {
+  } else if (myParticles[1].key > lastKey && myPlace > 0) {
       int iPrevIndex = dm->responsibleIndex[myPlace - 1];
       streamingProxy[iPrevIndex].requestRemoteMoments(key, sender);
   } else {
@@ -3435,12 +4768,34 @@ void TreePiece::requestRemoteMoments(const Tree::NodeKey key, int sender) {
   }
 }
 
+/// \brief Answer a moment request from another PE of this process, after
+/// the local tree is built (DataManager::requestRemoteMomentsNode).  Only
+/// Internal and Bucket nodes: they do not change until the next tree
+/// build.
+/// @return false if the request must go to this piece instead
+bool TreePiece::serveRemoteMomentsShared(const Tree::NodeKey key,
+                                         int sender) {
+  GenericTreeNode *node = keyToNode(key);
+  if(node == NULL) return false;
+  const NodeType type = node->getType();
+  if((type != Internal && type != Bucket) || !(node->moments.totalMass > 0))
+    return false;
+  CkEntryOptions opts;
+  opts.setPriority((unsigned int) -100000000);
+  streamingProxy[sender].receiveRemoteMoments(key, type,
+    node->firstParticle, node->particleCount, thisIndex, CkMyNode(),
+    node->moments,
+    node->boundingBox, node->bndBoxBall, node->iParticleTypes,
+    node->nSPH, &opts);
+  return true;
+}
+
 /// \brief response from requestRemoteMoments
 void TreePiece::receiveRemoteMoments(const Tree::NodeKey key,
 				     Tree::NodeType type,
 				     int firstParticle,
 				     int numParticles,
-             int remIdx,
+             int remIdx, int remNode,
 				     const MultipoleMoments& moments,
 				     const OrientedBox<double>& box,
 				     const OrientedBox<double>& boxBall,
@@ -3449,6 +4804,7 @@ void TreePiece::receiveRemoteMoments(const Tree::NodeKey key,
   GenericTreeNode *node = keyToNode(key);
   CkAssert(node != NULL);
   MERGE_REMOTE_REQUESTS_VERBOSE(("[%d] receiveRemoteMoments %llu\n",thisIndex,key));
+  if(remNode >= 0) dm->learnNodeOfOwner(remIdx, remNode);
   // assign the incoming moments to the node
   if (type == Empty) node->makeEmpty();
   else {
@@ -3467,6 +4823,28 @@ void TreePiece::receiveRemoteMoments(const Tree::NodeKey key,
   }
 
 #ifdef MERGE_REMOTE_REQUESTS
+  if(!procMomentsAsked.empty() && procMomentsAsked.erase(key)) {
+    // pass the reply on to the pieces of this process that need it too
+    DataManager::ProcMoments m;
+    m.type = type;
+    m.firstParticle = firstParticle;
+    m.numParticles = numParticles;
+    m.remIdx = remIdx;
+    m.moments = moments;
+    m.box = box;
+    m.boxBall = boxBall;
+    m.iParticleTypes = iParticleTypes;
+    m.nSPH = nSPH;
+    std::vector<int> waiting;
+    dm->procMomentsArrived(key, m, waiting);
+    for(int w : waiting) {
+      CkEntryOptions opts;
+      opts.setPriority((unsigned int) -100000000);
+      streamingProxy[w].receiveRemoteMoments(key, type, firstParticle,
+        numParticles, remIdx, -1, moments, box, boxBall, iParticleTypes, nSPH,
+        &opts);
+    }
+  }
   deliverMomentsToClients(node);
 #endif
  
@@ -3528,7 +4906,8 @@ GenericTreeNode *TreePiece::boundaryParentReady(GenericTreeNode *parent){
       opts.setPriority((unsigned int) -100000000);
       streamingProxy[(*l)[i]].receiveRemoteMoments(parent->getKey(),
         parent->getType(), parent->firstParticle, parent->particleCount,
-        thisIndex, parent->moments, parent->boundingBox, parent->bndBoxBall,
+        thisIndex, CkMyNode(), parent->moments, parent->boundingBox,
+        parent->bndBoxBall,
           parent->iParticleTypes, parent->nSPH, &opts);
     }
     delete l;
@@ -3583,7 +4962,8 @@ void TreePiece::deliverMomentsToClients(const std::map<NodeKey,NonLocalMomentsCl
   for(int i = 0; i < clients.length(); i++){
     MERGE_REMOTE_REQUESTS_VERBOSE(("[%d] send %llu (%s) moments to %d\n", thisIndex, node->getKey(), typeString(node->getType()),clients[i].clientTreePiece->getIndex()));
     clients[i].clientTreePiece->receiveRemoteMoments(node->getKey(),node->getType(),
-      node->firstParticle,node->particleCount,node->remoteIndex,node->moments,
+      node->firstParticle,node->particleCount,node->remoteIndex,-1,
+        node->moments,
         node->boundingBox,node->bndBoxBall,node->iParticleTypes,
         node->nSPH);
   }
@@ -3600,6 +4980,11 @@ void TreePiece::treeBuildComplete(){
   CkAssert(localTreeBuildComplete);
   localTreeBuildComplete = false;
   CkAssert(nonLocalMomentsClients.empty());
+  CkAssert(procMomentsAsked.empty());
+  if(bProcMoments) {
+    bProcMoments = false;
+    dm->procMomentsLeave();
+  }
 #endif
 
 #ifdef PUSH_GRAVITY
@@ -3678,8 +5063,9 @@ int TreePiece::initBuckets() {
     // multi-timstep regime.
     // node->boundingBox.reset();  // XXXX dangerous should have separate
 				// Active bounds
+    if (!bRungBounds || node->rungs >= gravActiveRung)
     for(int i = node->firstParticle; i <= node->lastParticle; ++i) {
-      if (myParticles[i].rung >= activeRung) {
+      if (myParticles[i].rung >= gravActiveRung) {
         nActive++;
         myParticles[i].treeAcceleration = 0;
         myParticles[i].potential = 0;
@@ -3734,7 +5120,7 @@ void TreePiece::startNextBucket() {
   int lcaLevel = lca->getLevel(lca->getKey());
 
   // set opt
-  sGravity->init(lca, activeRung, sLocal);
+  sGravity->init(lca, gravActiveRung, sLocal);
   // must set lowest node here
 #ifdef CHANGA_REFACTOR_MEMCHECK
   CkPrintf("startNextBucket memcheck after init\n");
@@ -3745,7 +5131,7 @@ void TreePiece::startNextBucket() {
   GenericTreeNode *target = bucketList[currentBucket];
 
   sTopDown->init(sGravity, this);
-  sGravity->init(target, activeRung, sLocal);
+  sGravity->init(target, gravActiveRung, sLocal);
 #endif
 
 #if INTERLIST_VER > 0
@@ -3860,6 +5246,21 @@ void TreePiece::fillGPUBuffer(fillGPUMsg *msg)
     CompactPartData *aLocalParts = dm->getBufLocalParts();
     CudaMultipoleMoments *aLocalMoments = dm->getLocalMoments();
     getDMParticles(aLocalParts, partIndex);
+    int *aActiveList = dm->getBufActiveList();
+    if (aActiveList != NULL) {
+        // Buffer indices of the active particles, counted as initBuckets
+        // counts them
+        int iActive = msg->activeIndex;
+        for (unsigned int j = 0; j < numBuckets; ++j) {
+            GenericTreeNode *bucket = bucketList[j];
+            if (bRungBounds && bucket->rungs < gravActiveRung)
+                continue;
+            for (int i = bucket->firstParticle; i <= bucket->lastParticle; ++i)
+                if (myParticles[i].rung >= gravActiveRung)
+                    aActiveList[iActive++] = bucket->bucketArrayIndex + i - bucket->firstParticle;
+        }
+        CkAssert(iActive - msg->activeIndex == getNumActiveParticles());
+    }
 #ifdef GPU_LOCAL_TREE_WALK
     // set the bucketStart and bucketSize for each bucket Node
     for (int j = 0; j < numBuckets; ++j) {
@@ -4016,7 +5417,7 @@ void TreePiece::nextBucket(dummyMsg *msg){
 #endif
   while(i<yield_num && currentBucket<numBuckets) {
     GenericTreeNode *target = bucketList[currentBucket];
-    if(target->rungs >= activeRung){
+    if(target->rungs >= gravActiveRung){
 #ifdef CHANGA_REFACTOR_INTERLIST_PRINT_BUCKET_START_FIN
       CkPrintf("[%d] local bucket active %d buckRem: %d + %d \n", thisIndex, currentBucket, sRemoteGravityState->counterArrays[0][currentBucket], sLocalGravityState->counterArrays[0][currentBucket]);
 #endif
@@ -4104,7 +5505,7 @@ void TreePiece::nextBucket(dummyMsg *msg){
       CmiMemoryCheck();
 #endif
 #else
-      while(currentBucket < numBuckets && bucketList[currentBucket]->rungs < activeRung){
+      while(currentBucket < numBuckets && bucketList[currentBucket]->rungs < gravActiveRung){
 
 	sLocalGravityState->counterArrays[0][currentBucket]--;
         finishBucket(currentBucket);
@@ -4145,7 +5546,7 @@ void TreePiece::nextBucket(dummyMsg *msg){
         // this entry call.  send*InteractionsToGpu() needs to know if
         // these are local or remote interactions, which it learns from
         // sGravity.
-        sGravity->init(NULL, activeRung, sLocal);
+        sGravity->init(NULL, gravActiveRung, sLocal);
         thisProxy[thisIndex].flushInteractionsToGpu((intptr_t) lc,
                                                     (intptr_t) ds);
       }
@@ -4223,12 +5624,38 @@ void TreePiece::calculateEwald(dummyMsg *msg) {
   }
 }
 
+void TreePiece::smoothLocalBegin() {
+  if (!bSmoothLocalBusy) {
+    bSmoothLocalBusy = true;
+    nodeLBMgrProxy.ckLocalBranch()->smoothPieceBegin();
+  }
+}
+
+void TreePiece::smoothLocalDone() {
+  if (bSmoothLocalBusy) {
+    bSmoothLocalBusy = false;
+    nodeLBMgrProxy.ckLocalBranch()->smoothPieceDone();
+  }
+}
+
+void TreePiece::sweepBegin() {
+  nodeLBMgrProxy.ckLocalBranch()->sweepBegin(++iSweepGen);
+}
+
+void TreePiece::sweepDone() {
+  nodeLBMgrProxy.ckLocalBranch()->sweepDone();
+}
+
+int TreePiece::nOtherIdlePes() {
+  return nodeLBMgrProxy.ckLocalBranch()->getOtherIdlePes().size();
+}
+
 bool TreePiece::otherIdlePesAvail() {
   vector<int> idlepes = nodeLBMgrProxy.ckLocalBranch()->getOtherIdlePes();
   if (idlepes.size() > 0.5 * CkMyNodeSize()) {
     return true;
   }
-  return false;
+    return false;
 }
 
 void TreePiece::callBucketEwald(int id) {
@@ -4358,7 +5785,7 @@ void TreePiece::calculateGravityRemote(ComputeChunkMsg *msg) {
 #if INTERLIST_VER > 0
     GenericTreeNode *lca = 0;
 #else
-    sGravity->init(target, activeRung, sRemote);
+    sGravity->init(target, gravActiveRung, sRemote);
 #endif
 
 #ifdef CHANGA_REFACTOR_MEMCHECK
@@ -4366,13 +5793,13 @@ void TreePiece::calculateGravityRemote(ComputeChunkMsg *msg) {
     CmiMemoryCheck();
 #endif
 
-    if (target->rungs >= activeRung) {
+    if (target->rungs >= gravActiveRung) {
 #if INTERLIST_VER > 0
       lca = getStartAncestor(sRemoteGravityState->currentBucket, prevRemoteBucket, root);
 
       int lcaLevel = lca->getLevel(lca->getKey());
       // set remote opt, etc
-      sGravity->init(lca, activeRung, sRemote);
+      sGravity->init(lca, gravActiveRung, sRemote);
 
       // need to enqueue the chunkroot replicas only once,
       // before walking the first bucket
@@ -4613,7 +6040,7 @@ int TreePiece::doBookKeepingForTargetActive(int curbucket, int end,
       finishBucket(j);
     }
 
-    if(bucketList[j]->rungs >= activeRung){
+    if(bucketList[j]->rungs >= gravActiveRung){
       numActualBuckets++;
     }
   }
@@ -4638,7 +6065,7 @@ int TreePiece::doBookKeepingForTargetInactive(int chunkNum, bool updatestate,
   CkPrintf("[%d] inactive remote bucket book-keep chunk: %d\n", thisIndex, chunkNum);
 #endif
   while(gravityState->currentBucket < numBuckets &&
-        bucketList[gravityState->currentBucket]->rungs < activeRung){
+        bucketList[gravityState->currentBucket]->rungs < gravActiveRung){
     if (updatestate) {
       gravityState->counterArrays[0][gravityState->currentBucket]--;
       finishBucket(gravityState->currentBucket);
@@ -4698,7 +6125,7 @@ void TreePiece::executeCkLoopParallelization(LoopParData *lpdata,
     // Interlist and normal versions both have 'target' nodes
     GenericTreeNode *target = bucketList[gravityState->currentBucket];
 
-    if (target->rungs >= activeRung) {
+    if (target->rungs >= gravActiveRung) {
 
       // now that the walk has been completed, do some book-keeping
       // keeping track of the fact that a chunk has been processed by some buckets
@@ -4758,10 +6185,18 @@ GenericTreeNode *TreePiece::getStartAncestor(int current, int previous, GenericT
 
 void TreePiece::finishNodeCache(const CkCallback& cb)
 {
+    finishNodeCacheLocal();
+    contribute(cb);
+    }
+
+void TreePiece::finishNodeCacheLocal()
+{
     int j;
 
     // Be sure cache is synced before we finish it.
     dm->getChunks(numChunks, prefetchRoots);
+    // No merged tree on this process: no node-cache phase was opened
+    if (dm->getRoot() == NULL) return;
     if(numChunks > 0) {
         CkArrayIndexMax idxMax = CkArrayIndex1D(thisIndex);
         cacheNode.ckLocalBranch()->cacheSync(numChunks, idxMax, localIndex);
@@ -4770,211 +6205,352 @@ void TreePiece::finishNodeCache(const CkCallback& cb)
     for (j = 0; j < numChunks; j++) {
 	cacheNode.ckLocalBranch()->finishedChunk(j, 0);
     }
-    contribute(cb);
     }
 
 #ifdef PUSH_GRAVITY
 /*
-  This method is intended to calculate forces in the 'small' timesteps,
-  i.e. when few particles are active. It causes the TreePiece to broadcast its
-  buckets to all other TreePieces. The others compute forces on its buckets
-  and contribute forces a reduction for this TreePiece in particular. When all
-  work has finished, quiescence is detected and we move on in the small step.
+  Push gravity, for the substeps where few particles are active
+  (Main::pushThreshold()).  Instead of each active bucket walking the global
+  tree and fetching remote data, the active buckets are sent to every process,
+  and each process computes the force of its own particles on them by walking
+  its merged tree (DataManager root) once per bucket, the buckets shared
+  over its PEs.
+  1. startPushGravity: each piece contributes its active buckets (plain
+     geometry) and particles to a concatenating reduction on the gravity
+     shadow array (SPH reductions in flight cannot interleave with it),
+     which is broadcast to PushGravityMgr (one branch per PE).
+  2. PushGravityMgr::pushBuckets: each PE walks its share of the buckets
+     and contributes the partial forces to a summing reduction, which is
+     broadcast to PushGravityMgr.
+  3. PushGravityMgr::pushResults: rank 0 of each process sends the forces
+     to its pieces that pushed particles (recvPushSlice), which add them
+     and contribute to the gravity callback.
+  Only standard collectives and messages are used, so migrations are
+  handled by the runtime.  Periodic runs: the walks cover the replicas,
+  and each owner adds the Ewald sum of its active buckets.
 */
 
-void TreePiece::startPushGravity(int am, double myTheta){
+/// @brief Header of one TreePiece's block in the gathered push data.  It
+/// is followed by nBuckets PushBucket and nParticles ExternalGravityParticle.
+struct PushBlockHeader {
+  int piece;
+  int nBuckets;
+  int nParticles;
+  int pad;
+};
+
+/// Values returned per pushed particle: acceleration (3), interaction
+/// mass, potential and the maximum inverse squared timestep.
+static const int nPushFields = 6;
+
+void TreePiece::startPushGravity(int am, double myTheta, const CkCallback &cb){
   LBTurnInstrumentOn();
   
   iterationNo++;
-  activeRung = am;
+  gravActiveRung = am;
+  cbGravity = cb;
   theta = myTheta;
   thetaMono = theta*theta*theta*theta;
 
-  CkAssert(!doMerge);
-  if(!createdSpanningTree){
-    createdSpanningTree = true;
-    allTreePieceSection = CProxySection_TreePiece::ckNew(thisProxy,0,numTreePieces-1,1);
-    CkMulticastMgr *mgr = CProxy_CkMulticastMgr(ckMulticastGrpId).ckLocalBranch();
-    allTreePieceSection.ckSectionDelegate(mgr);
-  }
-
-  BucketMsg *msg = createBucketMsg();
-  if(msg != NULL) allTreePieceSection.recvPushBuckets(msg);
-}
-
-BucketMsg *TreePiece::createBucketMsg(){
-  int saveNumActiveParticles = 0;
-  int numActiveParticles = 0;
-  int numActiveBuckets = 0;
-
-  // First count the number of active particles and buckets
-  for(int i = 0; i < bucketList.size(); i++){
-    GenericTreeNode *bucket = bucketList[i];
-    int buckStart = bucket->firstParticle; 
-    int buckEnd = bucket->lastParticle;
-    GravityParticle *buckParticles = bucket->particlePointer;
-    saveNumActiveParticles = numActiveParticles;
-    for(int j = 0; j <= buckEnd-buckStart; j++){
-      if(buckParticles[j].rung >= activeRung){
-        numActiveParticles++;
-      }
-    }
-    if(numActiveParticles > saveNumActiveParticles) numActiveBuckets++;
-  }
-
-
-  if(numActiveParticles == 0) return NULL;
-
-  // allocate message
-  BucketMsg *msg = new (numActiveBuckets,numActiveParticles) BucketMsg;
-
-  numActiveParticles = 0;
-  numActiveBuckets = 0;
-
-  // Copy active particles and buckets into message; change pointer offsets
-  // of bucket particle boundaries to integers
-  for(int i = 0; i < bucketList.size(); i++){
-    // source bucket
-    GenericTreeNode *sbucket = bucketList[i];
-    int buckStart = sbucket->firstParticle; 
-    int buckEnd = sbucket->lastParticle;
-    GravityParticle *buckParticles = sbucket->particlePointer;
-    saveNumActiveParticles = numActiveParticles;
-    for(int j = 0; j <= buckEnd-buckStart; j++){
-      if(buckParticles[j].rung >= activeRung){
-        // copy active particle to bucket msg
-        msg->particles[numActiveParticles] = buckParticles[j]; 
-        numActiveParticles++;
-      }
-    }
-    if(numActiveParticles > saveNumActiveParticles){
-      // copy active bucket to bucket msg
-      msg->buckets[numActiveBuckets] = *sbucket;
-      GenericTreeNode &tbucket = msg->buckets[numActiveBuckets];
-      // set particle bounds for copied bucket (as integers)
-      tbucket.particlePointer = NULL;
-      tbucket.firstParticle = saveNumActiveParticles;
-      tbucket.lastParticle = numActiveParticles-1;
-      numActiveBuckets++;
-    }
-  }
-
-  msg->numBuckets = numActiveBuckets;
-  msg->numParticles = numActiveParticles;
-  msg->whichTreePiece = thisIndex;
-
-  return msg;
-}
-
-void TreePiece::recvPushBuckets(BucketMsg *msg){
-  GenericTreeNode *foreignBuckets;
-  int numForeignBuckets;
-
-
-  int numFields = 4;
-  // make sure there is enough space for foreignParticles
-  foreignParticles.resize(msg->numParticles);
-  foreignParticleAccelerations.resize(numFields*msg->numParticles);
-  // obtain positions of foreignParticles from message
-  unpackBuckets(msg,foreignBuckets,numForeignBuckets);
-  if(myNumParticles > 0){
-    // If there is a local tree associated with this tree piece,
-    // calculate forces on foreignParticles due to it
-    calculateForces(foreignBuckets,numForeignBuckets);
-  }
-  // update cookie
-  CkGetSectionInfo(cookieJar[msg->whichTreePiece],msg);
-
-  for(int i = 0; i < msg->numParticles; i++){
-    foreignParticleAccelerations[numFields*i] = foreignParticles[i].treeAcceleration.x;
-    foreignParticleAccelerations[numFields*i+1] = foreignParticles[i].treeAcceleration.y;
-    foreignParticleAccelerations[numFields*i+2] = foreignParticles[i].treeAcceleration.z;
-    foreignParticleAccelerations[numFields*i+3] = foreignParticles[i].interMass;
-  }
-
-  // contribute accelerations
-  CkCallback cb(CkIndex_TreePiece::recvPushAccelerations(NULL),CkArrayIndex1D(msg->whichTreePiece),thisProxy);
-  CkMulticastMgr *mgr = CProxy_CkMulticastMgr(ckMulticastGrpId).ckLocalBranch();
-  mgr->contribute(foreignParticleAccelerations.length()*sizeof(double),&foreignParticleAccelerations[0],CkReduction::sum_double,cookieJar[msg->whichTreePiece],cb);
-
-  delete msg;
-}
-
-void TreePiece::unpackBuckets(BucketMsg *msg, GenericTreeNode *&foreignBuckets, int &numForeignBuckets){
-  // Copy foreign particle positions, etc. into local buffer
-  for(int i = 0; i < msg->numParticles; i++){
-    foreignParticles[i] = msg->particles[i];
-    foreignParticles[i].treeAcceleration.x = 0.0;
-    foreignParticles[i].treeAcceleration.y = 0.0;
-    foreignParticles[i].treeAcceleration.z = 0.0;
-    foreignParticles[i].interMass = 0.0;
-  }
-
-  // Make buckets point to appropriate positions in local buffer of particles
-  foreignBuckets = msg->buckets;
-  numForeignBuckets = msg->numBuckets;
-
-  GravityParticle *baseParticlePtr = &foreignParticles[0];
-  for(int i = 0; i < numForeignBuckets; i++){
-    GenericTreeNode &bucket = foreignBuckets[i];
-    bucket.particlePointer = baseParticlePtr+bucket.firstParticle;
-  }
-}
-
-void TreePiece::calculateForces(GenericTreeNode *foreignBuckets, int numForeignBuckets){
-  TopDownTreeWalk topdown;
-  GravityCompute grav;
-  NullState nullState;
-  PushGravityOpt pushOpt;
-
-  grav.init(NULL,activeRung,&pushOpt);
-
-  CkAssert(root != NULL);
-  for(int i = 0; i < numForeignBuckets; i++){
-    GenericTreeNode &target = foreignBuckets[i];
-    grav.setComputeEntity(&target);
-    topdown.init(&grav,this);
-    // for each replica
-    for(int x = -nReplicas; x <= nReplicas; x++){
-      for(int y = -nReplicas; y <= nReplicas; y++){
-        for(int z = -nReplicas; z <= nReplicas; z++){
-          // begin walk at root
-          // -1 for chunk and active walk index
-          // bucket number 'i' doesn't serve any purpose,
-          // since this traversal will not generate any remote requests.
-          topdown.walk(root,&nullState,-1,encodeOffset(i,x,y,z),-1);
+  // Zero what the push result is added to, as initBuckets() does for pull
+  // (only the buckets that reach the active rung hold actives)
+  if(myNumParticles > 0)
+  forRungRanges(gravActiveRung, [&](int iFirst, int iLast, GenericTreeNode *) {
+    for(int i = iFirst; i <= iLast; i++){
+      if(myParticles[i].rung >= gravActiveRung){
+        myParticles[i].treeAcceleration = 0;
+        myParticles[i].potential = 0;
+        myParticles[i].dtGrav = 0;
+        if(bComove && !bPeriodic){
+          myParticles[i].treeAcceleration = dRhoFac*myParticles[i].position;
+          myParticles[i].potential = -0.5*dRhoFac*myParticles[i].position.lengthSquared();
+          myParticles[i].dtGrav = dRhoFac;
         }
       }
     }
-  }
-}
+  });
+  // SPH may now add its forces
+  bBucketsInited = true;
 
-void TreePiece::recvPushAccelerations(CkReductionMsg *msg){
-  double *accelerations = (double *) msg->getData();
-  int numAccelerations = msg->getSize()/sizeof(double);
-  int j = 0;
-
-  int numUpdates = 0;
-  int numFields = 4;
-  for(int i = 1; i <= myNumParticles; i++){
-    if(myParticles[i].rung >= activeRung){ 
-      myParticles[i].treeAcceleration.x = accelerations[j];
-      myParticles[i].treeAcceleration.y = accelerations[j+1];
-      myParticles[i].treeAcceleration.z = accelerations[j+2];
-
-      myParticles[i].interMass = accelerations[j+3]; 
-      j += numFields;
-      numUpdates++;
-
-      double totalMass = myParticles[i].mass+myParticles[i].interMass;
-      if(totalMass != myTotalMass){
-        CkPrintf("[%d] particle %d interMass %f should be %f partMass %f\n", thisIndex, i, totalMass, myTotalMass, myParticles[i].mass);
-        CkAbort("bad intermass\n");
+  // Pack the active buckets in tree order.  pushTargets remembers the
+  // particles sent, since the result comes back in the same order.
+  std::vector<PushBucket> buckets;
+  std::vector<GenericTreeNode *> ewaldBuckets;
+  pushTargets.clear();
+  // An empty piece's bucketList is left over from the previous tree
+  if(myNumParticles > 0) {
+    for(unsigned int i = 0; i < bucketList.size(); i++){
+      GenericTreeNode *bucket = bucketList[i];
+      if(bRungBounds && bucket->rungs < gravActiveRung)
+        continue;  // no active particle in this bucket
+      const int first = pushTargets.size();
+      OrientedBox<cosmoType> activeBox;  // of the particles sent
+      for(int j = bucket->firstParticle; j <= bucket->lastParticle; j++)
+        if(myParticles[j].rung >= gravActiveRung) {
+          pushTargets.push_back(j);
+          activeBox.grow(myParticles[j].position);
+        }
+      if((int)pushTargets.size() > first) {
+        PushBucket b;
+        b.boundingBox = gravActiveBox ? activeBox : bucket->boundingBox;
+        b.center = bucket->moments.cm;
+        b.soft = bucket->moments.soft;
+#ifdef HEXADECAPOLE
+        b.softMin = bucket->moments.softMin;
+#endif
+        b.firstParticle = first;
+        b.lastParticle = pushTargets.size() - 1;
+        buckets.push_back(b);
+        ewaldBuckets.push_back(bucket);
       }
     }
   }
-  CkAssert(numUpdates == numAccelerations/numFields);
+
+  // Periodic: the Ewald sum of the images beyond the replicas needs only
+  // the root moments, so the owner adds it here, as pull does per bucket.
+  // The h-loop table was built by DataManager::EwaldInit() at tree build.
+  if(bEwald && !ewaldBuckets.empty()) {
+    for(unsigned int i = 0; i < ewaldBuckets.size(); i++)
+      BucketEwald(ewaldBuckets[i], nReplicas, fEwCut);
+  }
+
+  std::vector<char> block;
+  if(!pushTargets.empty()) {
+    PushBlockHeader h;
+    h.piece = thisIndex;
+    h.nBuckets = buckets.size();
+    h.nParticles = pushTargets.size();
+    h.pad = 0;
+    block.resize(sizeof(h) + h.nBuckets*sizeof(PushBucket)
+                 + h.nParticles*sizeof(ExternalGravityParticle));
+    char *p = block.data();
+    memcpy(p, &h, sizeof(h));
+    p += sizeof(h);
+    memcpy(p, buckets.data(), h.nBuckets*sizeof(PushBucket));
+    p += h.nBuckets*sizeof(PushBucket);
+    for(int i = 0; i < h.nParticles; i++) {
+      ExternalGravityParticle part = myParticles[pushTargets[i]];
+      memcpy(p, &part, sizeof(part));
+      p += sizeof(part);
+    }
+  }
+  CkCallback cbBuckets(CkIndex_PushGravityMgr::pushBuckets(NULL), pushGravityMgrProxy);
+  gravityProxy[thisIndex].ckLocal()->contribute(block.size(), block.data(),
+                                                CkReduction::concat, cbBuckets);
+  // Nothing comes back to a piece without active particles
+  if(pushTargets.empty())
+    gravityProxy[thisIndex].ckLocal()->contribute(cbGravity);
 }
+
+
+/// @brief Compute the forces of this process's particles on a share of the
+/// pushed buckets (every nodeSize-th one), walking the merged tree of the
+/// process, and contribute them to the summing reduction.
+void PushGravityMgr::pushBuckets(CkReductionMsg *msg){
+  const char *data = (const char *) msg->getData();
+  const int size = msg->getSize();
+  DataManager *dm = (DataManager*)CkLocalNodeBranch(dataManagerID);
+  const int rank = CkMyRank(), nRank = CkMyNodeSize();
+
+  // Global particle offsets follow the block order of this message, which
+  // every PE receives.  Rank 0 remembers the blocks of its process's
+  // pieces, to deliver their results.
+  std::set<int> localPieces;
+  if(rank == 0)
+    for(int i = 0; i < dm->registeredTreePieces.length(); i++)
+      localPieces.insert(dm->registeredTreePieces[i].treePiece->getIndex());
+  ownerPiece.clear(); ownerOffset.clear(); ownerCount.clear();
+  int nParticles = 0, nBuckets = 0, maxBucket = 0;
+  for(int pos = 0; pos < size; ) {
+    PushBlockHeader h;
+    memcpy(&h, data + pos, sizeof(h));
+    if(localPieces.count(h.piece)) {
+      ownerPiece.push_back(h.piece);
+      ownerOffset.push_back(nParticles);
+      ownerCount.push_back(h.nParticles);
+    }
+    const PushBucket *b = (const PushBucket *)(data + pos + sizeof(h));
+    for(int i = 0; i < h.nBuckets; i++)
+      maxBucket = std::max(maxBucket, b[i].lastParticle - b[i].firstParticle + 1);
+    nParticles += h.nParticles;
+    nBuckets += h.nBuckets;
+    pos += sizeof(h) + h.nBuckets*sizeof(PushBucket)
+      + h.nParticles*sizeof(ExternalGravityParticle);
+  }
+
+  // Per particle nPushFields values; then the total mass (PE 0; the
+  // merged root has the moments of all particles) and a count (rank 0 of
+  // each process), to check that every process contributed once.
+  pushResult.assign(nPushFields*nParticles + 2, 0.0);
+  if(CkMyPe() == 0 && dm->root != NULL)
+    pushResult[nPushFields*nParticles] = dm->root->moments.totalMass;
+  if(rank == 0)
+    pushResult[nPushFields*nParticles + 1] = 1.0;
+
+  // Copy this PE's share of the buckets (every nRank-th one): the walks
+  // run in slices after this message is gone.
+  pushItems.clear();
+  pushParts.clear();
+  iPushItem = 0;
+  pushMaxBucket = maxBucket;
+  if(dm->root != NULL && dm->registeredTreePieces.length() > 0 && nBuckets > rank) {
+    pushLocalPiece.assign(numTreePieces, 0);
+    for(int i = 0; i < dm->registeredTreePieces.length(); i++)
+      pushLocalPiece[dm->registeredTreePieces[i].treePiece->getIndex()] = 1;
+    int iPart = 0, iBucket = 0;
+    for(int pos = 0; pos < size; ) {
+      PushBlockHeader h;
+      memcpy(&h, data + pos, sizeof(h));
+      pos += sizeof(h);
+      const PushBucket *b = (const PushBucket *)(data + pos);
+      pos += h.nBuckets*sizeof(PushBucket);
+      const char *parts = data + pos;
+      pos += h.nParticles*sizeof(ExternalGravityParticle);
+      for(int i = 0; i < h.nBuckets; i++, iBucket++) {
+        if(iBucket % nRank != rank) continue;
+        PushItem it;
+        it.b = b[i];
+        it.n = b[i].lastParticle - b[i].firstParticle + 1;
+        it.firstPart = pushParts.size();
+        it.resultOffset = iPart + b[i].firstParticle;
+        for(int j = 0; j < it.n; j++) {
+          ExternalGravityParticle part;
+          memcpy(&part, parts + (b[i].firstParticle + j)*sizeof(part),
+                 sizeof(part));
+          pushParts.push_back(part);
+        }
+        pushItems.push_back(it);
+      }
+      iPart += h.nParticles;
+    }
+  }
+  pushSlice();
+}
+
+/// @brief Next slice of this PE's push walks, queued below the SPH walks
+/// and the cache traffic.
+void PushGravityMgr::pushContinue(){
+  pushSlice();
+}
+
+/// @brief Walk this PE's pushed buckets for about dPushSliceTime, then queue
+/// the rest at low priority; when all are done, contribute the partial
+/// forces to the summing reduction.  Run in one entry, the walks kept a
+/// process that holds dense regions from serving the other processes'
+/// SPH passes.
+void PushGravityMgr::pushSlice(){
+  static const double dPushSliceTime = 1e-4;
+  if(iPushItem < pushItems.size()) {
+    DataManager *dm = (DataManager*)CkLocalNodeBranch(dataManagerID);
+    // The walk only reads the pieces' trees and particles; any local
+    // piece provides decodeOffset.
+    TreePiece *owner = dm->registeredTreePieces[0].treePiece;
+    TopDownTreeWalk topdown;
+    GravityCompute grav;
+    NullState nullState;
+    PushGravityOpt pushOpt;
+    pushOpt.localPiece = &pushLocalPiece;
+    // Only active particles are sent: walk with rung 0 for all of them
+    grav.init(NULL, 0, &pushOpt);
+    std::vector<GravityParticle> targets(pushMaxBucket);
+    BinaryTreeNode target;
+    target.setType(Bucket);
+    target.firstParticle = 0;
+    target.particlePointer = targets.data();
+    const double tEnd = CkWallTimer() + dPushSliceTime;
+    while(iPushItem < pushItems.size()) {
+      const PushItem &it = pushItems[iPushItem++];
+      for(int j = 0; j < it.n; j++) {
+        GravityParticle &t = targets[j];
+        t = pushParts[it.firstPart + j];
+        t.rung = 0;
+        t.treeAcceleration = 0;
+        t.potential = 0;
+        t.dtGrav = 0;
+        t.interMass = 0;
+      }
+      target.boundingBox = it.b.boundingBox;
+      target.moments.cm = it.b.center;
+      target.moments.soft = it.b.soft;
+#ifdef HEXADECAPOLE
+      target.moments.softMin = it.b.softMin;
+#endif
+      target.lastParticle = it.n - 1;
+      grav.setComputeEntity(&target);
+      topdown.init(&grav, owner);
+      // This process's particles and their periodic images, as the
+      // pull walk places the chunk roots
+      const int nRep = owner->nReplicas;
+      for(int x = -nRep; x <= nRep; x++)
+        for(int y = -nRep; y <= nRep; y++)
+          for(int z = -nRep; z <= nRep; z++)
+            topdown.walk(dm->root, &nullState, -1, encodeOffset(0,x,y,z), -1);
+      for(int j = 0; j < it.n; j++) {
+        const GravityParticle &t = targets[j];
+        double *r = &pushResult[nPushFields*(it.resultOffset + j)];
+        r[0] = t.treeAcceleration.x;
+        r[1] = t.treeAcceleration.y;
+        r[2] = t.treeAcceleration.z;
+        r[3] = t.interMass;
+        r[4] = t.potential;
+        r[5] = t.dtGrav;
+      }
+      if(CkWallTimer() > tEnd) break;
+    }
+  }
+  if(iPushItem < pushItems.size()) {
+    CkEntryOptions opts;
+    opts.setPriority((unsigned int) 1000000000);
+    thisProxy[CkMyPe()].pushContinue(&opts);
+    return;
+  }
+  CkCallback cbResult(CkIndex_PushGravityMgr::pushResults(NULL), thisProxy);
+  contribute(pushResult.size()*sizeof(double), pushResult.data(), pushGravityReduction, cbResult);
+}
+
+/// @brief Rank 0 of each process sends the summed push forces to the pieces
+/// of its process that pushed particles.
+void PushGravityMgr::pushResults(CkReductionMsg *msg){
+  if(CkMyRank() != 0) return;
+  const double *result = (const double *) msg->getData();
+  const int nParticles = (msg->getSize()/sizeof(double) - 2)/nPushFields;
+  const double totalMass = result[nPushFields*nParticles];
+  const double nContrib = result[nPushFields*nParticles + 1];
+  for(unsigned int k = 0; k < ownerPiece.size(); k++)
+    treeProxy[ownerPiece[k]].recvPushSlice(totalMass, nContrib, nPushFields*ownerCount[k],
+                                           const_cast<double *>(result + nPushFields*ownerOffset[k]));
+}
+
+/// @brief Add the summed push forces to this piece's active particles.
+void TreePiece::recvPushSlice(double totalMass, double nContrib, int n, double *values){
+  if(nContrib != CkNumNodes())
+    CkAbort("push gravity: %g contributions from %d processes\n", nContrib, CkNumNodes());
+  CkAssert(n == nPushFields*(int)pushTargets.size());
+
+  // Each periodic image adds the total mass once more
+  const double nImages = (2*nReplicas + 1)*(2*nReplicas + 1)*(2*nReplicas + 1);
+  int nOver = 0;
+  for(unsigned int k = 0; k < pushTargets.size(); k++) {
+    GravityParticle &p = myParticles[pushTargets[k]];
+    const double *r = &values[nPushFields*k];
+    p.treeAcceleration.x += r[0];
+    p.treeAcceleration.y += r[1];
+    p.treeAcceleration.z += r[2];
+    p.interMass = r[3];
+    p.potential += r[4];
+    if(r[5] > p.dtGrav) p.dtGrav = r[5];
+    // Every process counts its mass once; a particle at the position of
+    // another one legitimately misses that one's mass.
+    if(p.interMass + p.mass > nImages*totalMass*(1.0 + 1e-9)) nOver++;
+  }
+  if(nOver > 0)
+    CkError("[%d] push gravity: %d of %zu actives see more than the total mass\n",
+            thisIndex, nOver, pushTargets.size());
+
+  // Use the gravity shadow array: SPH has independent reductions in flight.
+  gravityProxy[thisIndex].ckLocal()->contribute(cbGravity);
+}
+
 #endif
 
 void TreePiece::findTotalMass(const CkCallback &cb){
@@ -4999,6 +6575,33 @@ void TreePiece::recvTotalMass(CkReductionMsg *msg){
 /// eventually call a remote walk (a walk on non-local nodes).  It
 /// then starts the Ewald initialization, and finally starts the local
 /// gravity walk.
+/// -actbox (a readonly): the gravity opening tests use the box of a target
+/// node's active particles (GenericTreeNode::activeBox) instead of its
+/// bounding box.
+int gravActiveBox = 0;
+
+/// The box of the particles on rungs >= rung beneath each local node that has
+/// any.  Nodes without active particles are not visited: the walks evaluate
+/// no lists on them, whatever their box.
+void TreePiece::setActiveBoxes(GenericTreeNode *node, int rung)
+{
+    node->activeBox.reset();
+    if(node->getType() == Bucket) {
+        for(int i = node->firstParticle; i <= node->lastParticle; i++)
+            if(myParticles[i].rung >= rung)
+                node->activeBox.grow(myParticles[i].position);
+        return;
+    }
+    for(int i = 0; i < node->numChildren(); i++) {
+        GenericTreeNode *c = node->getChildren(i);
+        if(c == NULL || c->rungs < rung) continue;
+        NodeType t = c->getType();
+        if(t != Bucket && t != Internal && t != Boundary) continue;
+        setActiveBoxes(c, rung);
+        node->activeBox.grow(c->activeBox);
+    }
+}
+
 void TreePiece::startGravity(int am, // the active mask for multistepping
                                int bUseCpu_, // whether the cpu or gpu will be used
 			       double myTheta, // opening criterion
@@ -5010,12 +6613,15 @@ void TreePiece::startGravity(int am, // the active mask for multistepping
   iterationNo++;
 
   cbGravity = cb;
-  activeRung = am;
+  gravActiveRung = am;
   theta = myTheta;
   thetaMono = theta*theta*theta*theta;
+  if(gravActiveBox && root != NULL && myNumParticles > 0)
+      setActiveBoxes(root, am);
 
 #ifdef CUDA
   bGPUBufferFilled = 0;
+  dm->gravityStart(am, bUseCpu);
 #endif
   starttime = CmiWallTimer();
 
@@ -5046,7 +6652,10 @@ void TreePiece::startGravity(int am, // the active mask for multistepping
     particleInterRemote[i] = 0;
   }
 
-  cacheNode.ckLocalBranch()->cacheSync(numChunks, idxMax, localIndex);
+  // A process whose pieces hold no particles has no merged tree: it makes no
+  // node requests and opens no node-cache phase (nor does it close one).
+  if (dm->getRoot() != NULL)
+    cacheNode.ckLocalBranch()->cacheSync(numChunks, idxMax, localIndex);
   cacheGravPart.ckLocalBranch()->cacheSync(numChunks, idxMax, dummy);
 
   nodeLBMgrProxy.ckLocalBranch()->registerTP();
@@ -5089,6 +6698,9 @@ void TreePiece::startGravity(int am, // the active mask for multistepping
 
   starttime = CmiWallTimer();
   myNumActiveParticles = initBuckets();
+#ifdef CUDA
+  dm->nGravActive += myNumActiveParticles;
+#endif
   traceUserBracketEvent(START_IB, starttime, CmiWallTimer());
   if(getNumActiveParticles() == 0) {
       // No active particles on this TreePiece; Short-circuit the tree
@@ -5121,7 +6733,7 @@ void TreePiece::startGravity(int am, // the active mask for multistepping
   starttime = CmiWallTimer();
   prefetchReq.reset();
   for (unsigned int i=1; i<=myNumParticles; ++i) {
-      if (myParticles[i].rung >= activeRung) {
+      if (myParticles[i].rung >= gravActiveRung) {
           prefetchReq.grow(myParticles[i].position);
       }
   }
@@ -5154,10 +6766,10 @@ void TreePiece::startGravity(int am, // the active mask for multistepping
 #endif
 
   // much of this part is common to interlist and normal algo.
-  compute->init((void *)0, activeRung, sLocal);
+  compute->init((void *)0, gravActiveRung, sLocal);
   localWalkState = compute->getNewState(numBuckets);
 
-  compute->init((void *)0, activeRung, sRemote);
+  compute->init((void *)0, gravActiveRung, sRemote);
   remoteWalkState = compute->getNewState(numBuckets, numChunks);
 
 
@@ -5200,7 +6812,7 @@ void TreePiece::startGravity(int am, // the active mask for multistepping
   if (!bUseCpu) {
 
       for(int i = 0; i < numBuckets; i++){
-        if(bucketList[i]->rungs >= activeRung){
+        if(bucketList[i]->rungs >= gravActiveRung){
           numActiveBuckets++;
         }
       }
@@ -5260,7 +6872,7 @@ void TreePiece::startGravity(int am, // the active mask for multistepping
   sRemoteGravityState->currentBucket = 0;
 
 
-  sPrefetch->init((void *)0, activeRung, sPref);
+  sPrefetch->init((void *)0, gravActiveRung, sPref);
   sTopDown->init(sPrefetch, this);
   sPrefetchState = sPrefetch->getNewState(1);
   // instead of prefetchWaiting, we count through state->counters[0]
@@ -5422,7 +7034,7 @@ void TreePiece::continueStartRemoteChunk(int chunk){
     // this method invocation does nothing. indeed, nothing
     // needs to be done because sPrefetch is always associated with
     // sPref
-    sPrefetch->reassoc((void *)0,activeRung,sPref);
+    sPrefetch->reassoc((void *)0,gravActiveRung,sPref);
 
     // instead of prefetchWaiting, we count through state->counters[0]
     //prefetchWaiting = (2*nReplicas + 1)*(2*nReplicas + 1)*(2*nReplicas + 1);
@@ -5468,6 +7080,13 @@ void TreePiece::startlb(const CkCallback &cb, int activeRung, bool bDoLB){
   iActiveRungLB = activeRung;
   if(verbosity > 1)
     CkPrintf("[%d] TreePiece %d calling AtSync()\n",CkMyPe(),thisIndex);
+
+  // A phase's load window ends at the first DD or load balancing after it.
+  // Without a DD since the last load balancing (star formation and feedback
+  // run on the domains of the step's DD) it ends here.
+  if(!bPhaseLoadSaved)
+      populateSavedPhaseData(iPrevRungLB, getObjTime(), nPrevActiveParts);
+  bPhaseLoadSaved = false;
 
   // Don't do LB; just save and reset loads.
   if (!bDoLB) {
@@ -5694,7 +7313,7 @@ void TreePiece::checkWalkCorrectness(){
 
   for(int i=0;i<numBuckets;i++){
     int wrong = 0;
-    if(bucketList[i]->rungs < activeRung) continue;
+    if(bucketList[i]->rungs < gravActiveRung) continue;
     if(bucketcheckList[i].size()!=count) wrong = 1;
     for (std::multiset<Tree::NodeKey>::iterator iter = bucketcheckList[i].begin(); iter != bucketcheckList[i].end(); iter++) {
       if (*iter != endKey) wrong = 1;
@@ -5789,6 +7408,41 @@ void TreePiece::pup(PUP::er& p) {
       if(nStoreSPH > 0) mySPHParticles = new extraSPHData[nStoreSPH];
       allocateStars();
   }
+  if(p.isMigration()) {
+    // A migration lands in the same executable: the particle arrays go as
+    // bytes (one copy each, not a PUP call per field), and each particle's
+    // SPH or star data pointer goes as its index.
+    p((char *)&myParticles[1], (size_t)myNumParticles*sizeof(GravityParticle));
+    std::vector<int> iExtra(myNumParticles, -1);
+    if(!p.isUnpacking())
+      for(unsigned int i = 1; i <= myNumParticles; i++) {
+        const GravityParticle &q = myParticles[i];
+        if(q.isGas())
+          iExtra[i-1] = (extraSPHData *)q.extraData - mySPHParticles;
+        else if(q.isStar())
+          iExtra[i-1] = (extraStarData *)q.extraData - myStarParticles;
+      }
+    PUParray(p, iExtra.data(), myNumParticles);
+    if(p.isUnpacking())
+      for(unsigned int i = 1; i <= myNumParticles; i++) {
+        GravityParticle &q = myParticles[i];
+        q.extraData = NULL;
+        if(q.isGas()) {
+          CkAssert(iExtra[i-1] >= 0 && iExtra[i-1] < myNumSPH);
+          q.extraData = mySPHParticles + iExtra[i-1];
+        }
+        else if(q.isStar()) {
+          CkAssert(iExtra[i-1] >= 0 && iExtra[i-1] < myNumStar);
+          q.extraData = myStarParticles + iExtra[i-1];
+        }
+        checkParticle(&q);
+      }
+    if(myNumSPH > 0)
+      p((char *)mySPHParticles, (size_t)myNumSPH*sizeof(extraSPHData));
+    if(myNumStar > 0)
+      p((char *)myStarParticles, (size_t)myNumStar*sizeof(extraStarData));
+  }
+  else {
   for(unsigned int i=1;i<=myNumParticles;i++){
     p | myParticles[i];
     checkParticle(&myParticles[i]);
@@ -5820,12 +7474,16 @@ void TreePiece::pup(PUP::er& p) {
 	    CkAssert(iStar < myNumStar);
 	    }
 	}
+    // extraData is not packed
+    else if(p.isUnpacking() && !myParticles[i].isGas())
+	myParticles[i].extraData = NULL;
   }
   for(unsigned int i=0;i<myNumSPH;i++){
     p | mySPHParticles[i];
   }
   for(unsigned int i=0;i<myNumStar;i++){
     p | myStarParticles[i];
+  }
   }
   p | basefilename;
   p | boundingBox;
@@ -5844,6 +7502,13 @@ void TreePiece::pup(PUP::er& p) {
   p | dRhoFac;
 
   p | numBuckets;
+  p | iSweepGen;
+  p | bDriftPending;
+  p | bDriftPendingFirst;
+  p | driftPend;
+  p | driftPendFirst;
+  p | iDriftPendHalfRung;
+  p | nDriftPendDone;
 #if INTERLIST_VER > 0
   p | prevBucket;
   p | prevRemoteBucket;
@@ -6220,7 +7885,7 @@ void TreePiece::receiveNodeCallback(GenericTreeNode *node, int chunk, int reqID,
 
   // reassociate objects with each other
   tw->reassoc(compute);
-  compute->reassoc(source, activeRung, a.o);
+  compute->reassoc(source, compute->getActiveRung(), a.o);
 
   // resume walk
   tw->resumeWalk(node, state, chunk, reqID, awi);
@@ -6280,7 +7945,7 @@ void TreePiece::receiveParticlesCallback(ExternalGravityParticle *egp, int num, 
       CkAssert(0);
       }
   
-  c->reassoc(source, activeRung, a.o);
+  c->reassoc(source, c->getActiveRung(), a.o);
   c->recvdParticles(egp,num,chunk,reqID,state,this, remoteBucket);
 }
 
@@ -6296,7 +7961,7 @@ void TreePiece::receiveParticlesFullCallback(GravityParticle *gp, int num,
   c = a.c;
   state = a.s;
 
-  c->reassoc(source, activeRung, a.o);
+  c->reassoc(source, c->getActiveRung(), a.o);
   c->recvdParticlesFull(gp,num,chunk,reqID,state,this, remoteBucket);
 }
 
@@ -6391,6 +8056,9 @@ void TreePiece::markWalkDone() {
         CkPrintf("[%d] inside markWalkDone, completedActiveWalks: %d, activeWalks: %d, contrib finishWalk\n", thisIndex, completedActiveWalks, (int) activeWalks.size());
 #endif
     nodeLBMgrProxy.ckLocalBranch()->finishedTPWork();
+#ifdef CUDA
+    dm->gravityPieceDone();
+#endif
     CkAssert(myNumParticles > 0 && getNumActiveParticles() > 0);
 	CkCallback cb = CkCallback(CkIndex_TreePiece::finishWalk(), pieces);
 	gravityProxy[thisIndex].ckLocal()->contribute(cb);
@@ -6413,16 +8081,25 @@ void TreePiece::finishWalk()
 
 #ifdef HAPI_TRACE
   if(verbosity > 1) {
-      CkPrintf("[%d] (%d) HAPI_TRACE localnode: %lld\n", thisIndex, activeRung, localNodeInteractions);
-      CkPrintf("[%d] (%d) HAPI_TRACE remotenode: %lld\n", thisIndex, activeRung, remoteNodeInteractions);
-      CkPrintf("[%d] (%d) HAPI_TRACE remoteresumenode: %lld\n", thisIndex, activeRung, remoteResumeNodeInteractions);
-      CkPrintf("[%d] (%d) HAPI_TRACE localpart: %lld\n", thisIndex, activeRung, localPartInteractions);
-      CkPrintf("[%d] (%d) HAPI_TRACE remotepart: %lld\n", thisIndex, activeRung, remotePartInteractions);
-      CkPrintf("[%d] (%d) HAPI_TRACE remoteresumepart: %lld\n", thisIndex, activeRung, remoteResumePartInteractions);
+      CkPrintf("[%d] (%d) HAPI_TRACE localnode: %lld\n", thisIndex, gravActiveRung, localNodeInteractions);
+      CkPrintf("[%d] (%d) HAPI_TRACE remotenode: %lld\n", thisIndex, gravActiveRung, remoteNodeInteractions);
+      CkPrintf("[%d] (%d) HAPI_TRACE remoteresumenode: %lld\n", thisIndex, gravActiveRung, remoteResumeNodeInteractions);
+      CkPrintf("[%d] (%d) HAPI_TRACE localpart: %lld\n", thisIndex, gravActiveRung, localPartInteractions);
+      CkPrintf("[%d] (%d) HAPI_TRACE remotepart: %lld\n", thisIndex, gravActiveRung, remotePartInteractions);
+      CkPrintf("[%d] (%d) HAPI_TRACE remoteresumepart: %lld\n", thisIndex, gravActiveRung, remoteResumePartInteractions);
   }
 #endif
 
+#ifdef CUDA
+  // The first piece of each process reports the process's gravity time
+  double rec[DataManager::nGravRecord];
+  dm->gravityRecord(rec);
+  gravityProxy[thisIndex].ckLocal()->contribute(sizeof(rec), rec,
+                                                CkReduction::max_double,
+                                                cbGravity);
+#else
   gravityProxy[thisIndex].ckLocal()->contribute(cbGravity);
+#endif
 }
 
 #if INTERLIST_VER > 0
@@ -6441,7 +8118,7 @@ void TreePiece::updateBucketState(int start, int end, int n, int chunk, State *s
   CkPrintf("[%d] data received book-keep\n", thisIndex);
 #endif
   for(int i = start; i < end; i++){
-    if(bucketList[i]->rungs >= activeRung){
+    if(bucketList[i]->rungs >= gravActiveRung){
        state->counterArrays[0][i] -= n;
 #if COSMO_PRINT_BK > 1
        CkPrintf("[%d] bucket %d numAddReq: %d,%d\n", thisIndex, i, sRemoteGravityState->counterArrays[0][i], sLocalGravityState->counterArrays[0][i]);
@@ -6464,7 +8141,7 @@ void TreePiece::updateUnfinishedBucketState(int start, int end, int n, int chunk
   CkPrintf("[%d] data missed book-keep (%d)\n", thisIndex, chunk);
 #endif
   for(int i = start; i < end; i++){
-    if(bucketList[i]->rungs >= activeRung){
+    if(bucketList[i]->rungs >= gravActiveRung){
        state->counterArrays[0][i] += n;
 #if COSMO_PRINT_BK > 1
        CkPrintf("[%d] bucket %d numAddReq: %d,%d\n", thisIndex, i, sRemoteGravityState->counterArrays[0][i], sLocalGravityState->counterArrays[0][i]);
@@ -6558,6 +8235,7 @@ void TreePiece::balanceBeforeInitialForces(const CkCallback &cb){
   string msname("MultistepLB");
   string orb3dname("Orb3dLB");
   string ms_sfcname("MultistepLB_SFC");
+  string ms_sfcdistname("MultistepLB_SFC_Dist");
   string ms_notoponame("MultistepLB_notopo");
   string msnode_notoponame("MultistepNodeLB_notopo");
   string orb3d_notoponame("Orb3dLB_notopo");
@@ -6576,7 +8254,8 @@ void TreePiece::balanceBeforeInitialForces(const CkCallback &cb){
         foundLB = Orb3d;
         break;
       }
-      else if(ms_sfcname == string(lbs[i]->lbName())){
+      else if(ms_sfcname == string(lbs[i]->lbName())
+              || ms_sfcdistname == string(lbs[i]->lbName())){
           foundLB = Multistep_SFC;
           break;
       }
@@ -6625,6 +8304,40 @@ int TreePiece::getResponsibleIndex(int first, int last){
   return dm->responsibleIndex[which];
 }
 
+#include "TreePieceReplica.h"
+
+void TreePiece::replicateTreePieces(const CkCallback& cb) {
+	acks_count = 0;
+	if (root == NULL) {
+		contribute(cb);
+		return;
+	}
+
+	int depth_count = ((Tree::BinaryTreeNode*)root)->countDepth(100000000);
+	// CkPrintf("[%d] Depth %d ^^^^ root key %d\n", thisIndex, depth_count, root->getKey());
+
+	for (int i = 0; i < _nTPReplicas; i++) {
+		int k = replicaPe(thisIndex, i);
+
+                TreeReplicaMsg *reply = new (depth_count * ALIGN_DEFAULT(sizeof(Tree::BinaryTreeNode)))
+                    TreeReplicaMsg(root->getKey(), thisIndex);
+
+
+		((Tree::BinaryTreeNode*)root)->packNodes((Tree::BinaryTreeNode*)reply->data, depth_count, 0);
+		tpReplicaProxy[k].recvTreePiece(reply);
+
+		acks_count++;
+	}
+	cbrepl = cb;
+}
+
+void TreePiece::recvAck() {
+	acks_count--;
+	if (acks_count == 0) {
+		contribute(cbrepl);
+	}
+}
+
 std::map<NodeKey,NonLocalMomentsClientList>::iterator TreePiece::createTreeBuildMomentsEntry(GenericTreeNode *pickedNode){
   std::pair<std::map<NodeKey,NonLocalMomentsClientList>::iterator,bool> ret;
   ret = nonLocalMomentsClients.insert(make_pair(pickedNode->getKey(),NonLocalMomentsClientList(pickedNode)));
@@ -6670,23 +8383,22 @@ void ReductionHelper::countTreePieces(const CkCallback &cb){
   contribute(cb);
 }
 
-void ReductionHelper::reduceBinCounts(int nBins, int64_t *binCounts, const CkCallback &cb){
+/// The PE-wide bin counts that the local TreePieces add their counts to;
+/// zeroed when the first piece of an evaluation asks for it.
+int64_t *ReductionHelper::binCountsFor(int nBins){
+  if(numTreePiecesCheckedIn == 0){
+    myBinCounts.resize(nBins);
+    memset(&myBinCounts[0], 0, nBins*sizeof(int64_t));
+  }
+  CkAssert(nBins == myBinCounts.size());
+  return &myBinCounts[0];
+}
+
+void ReductionHelper::reduceBinCounts(int nBins, const CkCallback &cb){
   numTreePiecesCheckedIn++;
   
   //CkPrintf("ReductionHelper %d recvd %d/%d contributions\n", CkMyPe(), numTreePiecesCheckedIn, myNumTreePieces);
-
-  if(numTreePiecesCheckedIn == 1){
-    // resize bin counts vector
-    myBinCounts.resize(nBins);
-    // initialize counts to contribution to reduction from first tree piece
-    memcpy(&myBinCounts[0], binCounts, nBins*sizeof(int64_t));
-  }
-  else{
-    CkAssert(nBins == myBinCounts.size());
-    for(int i = 0; i < nBins; i++){
-      myBinCounts[i] += binCounts[i];
-    }
-  }
+  CkAssert(nBins == myBinCounts.size());
 
   // is it time to contribute to PE-wide reduction yet?
   if(numTreePiecesCheckedIn == localTreePieces.presentTreePieces.size()){
@@ -6714,5 +8426,3 @@ void ReductionHelper::senseLocalTreePieces(){
 }
 
 #endif
-
-

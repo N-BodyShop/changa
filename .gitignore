@@ -27,3 +27,7 @@ cuda.mk
 
 # Dependency files
 *.d
+
+# the test suite ci/regression.sh fetches
+/astropond/
+/.venv/

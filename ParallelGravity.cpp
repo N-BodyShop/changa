@@ -34,7 +34,10 @@
 #include "Sorter.h"
 #include "ParallelGravity.h"
 #include "DataManager.h"
+#include "MHDVariable.h"
+#include "TreePieceReplica.h"
 #include "IntraNodeLBManager.h"
+#include "MultistepLB_SFC_Dist.h"
 #include "TipsyFile.h"
 #include "param.h"
 #include "smooth.h"
@@ -42,9 +45,11 @@
 #include "starform.h"
 #include "feedback.h"
 #include "SIDM.h"
+#include "FDM.h"
 #include "externalForce.h"
 #include "formatted_string.h"
 #include "PETreeMerger.h"
+#include "SimdUtils.h"
 #ifdef COLLISION
 #include "collision.h"
 #endif
@@ -75,6 +80,10 @@ CProxy_ReductionHelper reductionHelperProxy;
 CProxy_LvArray lvProxy;	    ///< Proxy for the liveViz array
 CProxy_LvArray smoothProxy; ///< Proxy for smooth reductions
 CProxy_LvArray gravityProxy; ///< Proxy for gravity reductions
+CProxy_CoolingMgr coolMgrProxy; ///< Cooling of other pieces' particles
+#ifdef PUSH_GRAVITY
+CProxy_PushGravityMgr pushGravityMgrProxy; ///< Per-process push gravity
+#endif
 /// @brief Proxy for the gravity particle cache group.
 CProxy_CkCacheManager<KeyType> cacheGravPart;
 /// @brief Proxy for the smooth particle cache group.
@@ -83,6 +92,7 @@ CProxy_CkCacheManager<KeyType> cacheSmoothPart;
 CProxy_NodeCache cacheNode;
 /// @brief Proxy for the DataManager
 CProxy_DataManager dMProxy;
+CProxy_TreePieceReplica tpReplicaProxy;
 /// @brief Proxy for Managing IntraNode load balancing with ckloop.
 CProxy_IntraNodeLBManager nodeLBMgrProxy;
 
@@ -90,6 +100,8 @@ CProxy_IntraNodeLBManager nodeLBMgrProxy;
 CProxy_DumpFrameData dfDataProxy;
 /// @brief Proxy for the PETreeMerger group.
 CProxy_PETreeMerger peTreeMergerProxy;
+/// @brief Aggregate the domain decomposition particle exchange per node.
+int bNodeShuffle;
 
 #ifdef CUDA
 /// @brief Proxies for the PE groups that ship interactions to the GPU
@@ -122,11 +134,38 @@ int _cacheLineDepth;
 /// @brief The number of buckets to process in the local gravity walk
 /// before yielding the processor.
 unsigned int _yieldPeriod;
+/// Load of a piece on a rung where it has no active particle follows all its
+/// particles through domain decomposition (otherwise it is predicted as 0).
+int bLBInactiveLoad;
+double dLBMoveCost;
+double dLBActiveCap;
+/// Oct domain decomposition also uses the measured work of the particles.
+int bWorkDD;
+/// With bWorkDD: domains keep the particle-count rule and only nodes
+/// with more than this fraction of a PE's work share are split (0: the
+/// work of all domains is balanced).
+double dWorkDDCap;
+/// With bWorkDD: a split for work leaves no domain of fewer than this
+/// number of buckets (0: the number of PEs per process).
+int nWorkDDFloor;
+/// With bWorkDD and dWorkDDCap: the particle-count domains are sized for
+/// this fraction less of the pieces, leaving the rest for work splits.
+double dWorkDDReserve;
+/// @brief Number of TreePiece replicas (0 = off).
+int _nTPReplicas;
 /// @brief The type of domain decomposition to use.
 DomainsDec domainDecomposition;
 double dExtraStore;		///< fraction of extra particle storage
 double dMaxBalance;		///< Max piece imbalance for load balancing
 double dGlassDamper;    // Damping inverse timescale for making glasses
+#ifdef SUPERBUBBLE
+int bThermalCondLinear; ///< conductivity dThermalCondCoeff, constant in code units
+#endif
+double dSoftQuadFrac;   ///< Softened quadrupole for nodes up to this radius / softening
+#ifdef ISOR
+double dDiskHr;         // ISOR EOS: cs = dDiskHr (R_cyl + 0.001)^-dDiskq
+double dDiskq;
+#endif
 int iGasModel; 			///< For backward compatibility
 int peanoKey;
 /// @brief type of tree to use.
@@ -141,6 +180,7 @@ unsigned int numTreePieces;
 unsigned int particlesPerChare;
 int nIOProcessor;		///< Number of pieces to be doing I/O at once
 int _prefetch;                  ///< Prefetch nodes for the remote walk
+int _gravPartShare;             ///< Fetch remote gravity particles once per process
 int _numChunks;                 ///< number of chunks into which to
                                 ///  split the remote walk.
 int _randChunks;                ///< Randomize the chunks for the
@@ -148,6 +188,11 @@ int _randChunks;                ///< Randomize the chunks for the
 unsigned int bucketSize;        ///< Maximum number of particles in a bucket.
 /// @brief Use Ckloop for node parallelization.
 int bUseCkLoopPar;
+#ifdef CUDACOOL
+/// @brief Pieces with at least this many gas particles to cool integrate
+/// the cooling on the GPU.
+int nGpuGasMinParts;
+#endif
 
 //jetley
 /// GPU related settings.
@@ -178,11 +223,6 @@ int prefetchDoneUE;
 
 CkGroupID dataManagerID;
 CkArrayID treePieceID;
-
-#ifdef PUSH_GRAVITY
-#include "ckmulticast.h"
-CkGroupID ckMulticastGrpId;
-#endif
 
 CProxy_ProjectionsControl prjgrp;
 
@@ -227,6 +267,44 @@ void _Trailer(void) {
 int killAt;
 int cacheSize;
 
+/// Wall time of the last flush of stdout by flushMainOutput().
+static double dLastOutputFlush = 0.0;
+
+static int flushStdout(void)
+{
+    fflush(stdout);
+    return 0;
+}
+
+/// @brief Make stdout block buffered on the process of the main chare.
+///
+/// Main prints at most of its resumes, and each resume is on the critical
+/// path of a substep (all PEs wait for its next broadcast).  When stdout is
+/// line buffered (a terminal, or `stdbuf -oL` in a job script) every line is
+/// a write() that can wake the launcher's I/O forwarding daemon on a busy
+/// core; under srun this cost the main PE about 0.5 ms per resume that
+/// printed.  The output is flushed instead at most once a second
+/// (flushMainOutput()), after each big step, and when the process aborts.
+static void bufferMainOutput()
+{
+    fflush(stdout);
+    setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+#if CMK_RECONVERSE
+    CmiRegisterAbortFlush(flushStdout);
+#endif
+    dLastOutputFlush = CkWallTimer();
+}
+
+/// @brief Flush stdout if bForce or a second has passed since the last flush.
+static void flushMainOutput(bool bForce)
+{
+    double t = CkWallTimer();
+    if(bForce || t - dLastOutputFlush > 1.0) {
+        flushStdout();
+        dLastOutputFlush = t;
+    }
+}
+
 ///
 /// @brief Main routine to start simulation.
 ///
@@ -237,11 +315,21 @@ int cacheSize;
 /// call to setupICs().
 ///
 Main::Main(CkArgMsg* m) {
+	bufferMainOutput();
 	args = m;
 	_cache = true;
 	mainChare = thishandle;
 	bIsRestarting = 0;
+	iCoolTimeGen = 0;
+	bBFieldFromFile = 0;
+	bSphStepZero = 0;
+	iDivBCleanStepCount = 0;
+	dDivBCleanDtMin = 1.0;
+	bFluxTargetSet = 0;
         bHaveAlpha = 0;
+#ifdef OUTURBDRIVER
+	outurb = NULL;
+#endif
 	bChkFirst = 1;
 	dSimStartTime = CkWallTimer();
 
@@ -310,6 +398,10 @@ Main::Main(CkArgMsg* m) {
 	param.bEpsAccStep = 1;
 	prmAddParam(prm, "bEpsAccStep", paramBool, &param.bEpsAccStep,
 		    sizeof(int),"epsacc", "Use sqrt(eps/a) timestepping");
+	param.bEpsAccH = 0;
+	prmAddParam(prm, "bEpsAccH", paramBool, &param.bEpsAccH,
+		    sizeof(int),"epsacch",
+		    "Gas: sqrt(h/a) instead of sqrt(min(h,eps)/a) timestepping; default on without gravity");
     param.bKepStep = 0;
     prmAddParam(prm, "bKepStep", paramBool, &param.bKepStep,
             sizeof(int),"kepstep",
@@ -334,6 +426,10 @@ Main::Main(CkArgMsg* m) {
 #endif
 	prmAddParam(prm, "bDtAdjust", paramBool, &param.bDtAdjust,
 		    sizeof(int),"dtadj", "Emergency adjust of timesteps");
+	param.bDtLimitInit = 1;
+	prmAddParam(prm, "bDtLimitInit", paramBool, &param.bDtLimitInit,
+		    sizeof(int),"dtliminit",
+		    "<Apply the rung limiter between neighbours when the initial rungs are set> = 1");
 	
 	param.bBenchmark = 0;
 	prmAddParam(prm, "bBenchmark", paramBool, &param.bBenchmark,
@@ -342,6 +438,16 @@ Main::Main(CkArgMsg* m) {
 	prmAddParam(prm,"dGlassDamper",paramDouble,&param.dGlassDamper,
 		sizeof(double), "dGlassDamper",
 		"<Damping force inverse timescale> = 0.0");
+#ifdef ISOR
+	param.dDiskHr = 0.1;
+	prmAddParam(prm,"dDiskHr",paramDouble,&param.dDiskHr,
+		sizeof(double), "DiskHr",
+		"<ISOR disk aspect ratio: cs = dDiskHr R^-dDiskq> = 0.1");
+	param.dDiskq = 0.5;
+	prmAddParam(prm,"dDiskq",paramDouble,&param.dDiskq,
+		sizeof(double), "Diskq",
+		"<ISOR sound-speed exponent: cs = dDiskHr R^-dDiskq> = 0.5");
+#endif
 	//
 	// Output flags
 	//
@@ -384,9 +490,31 @@ Main::Main(CkArgMsg* m) {
 	param.bDoStellarLW = 1; /*CC */
 	prmAddParam(prm,"bDoStellarLW",paramBool,&param.bDoStellarLW,sizeof(int),
 		    "LWout","enable/disable Lyman Werner outputs = -LWout");
-	param.nSmooth = 32;
+	param.nSmooth = 64;
 	prmAddParam(prm, "nSmooth", paramInt, &param.nSmooth,
 		    sizeof(int),"s", "Number of neighbors for smooth");
+	param.nSmoothMin = 8;
+	prmAddParam(prm,"nSmoothMin",paramInt,&param.nSmoothMin,
+				sizeof(int),"smin","<Minimum neighbour count for CORRPARTITION ball gather> = 8");
+	param.nSmoothMax = 640;
+	prmAddParam(prm,"nSmoothMax",paramInt,&param.nSmoothMax,
+				sizeof(int),"smax","<Maximum neighbour count for CORRPARTITION ball gather> = 50 nSmooth");
+	param.nInitCorrIter = 50;
+	prmAddParam(prm,"nInitCorrIter",paramInt,&param.nInitCorrIter,
+				sizeof(int),"nInitCorrIter","<Number of initial CORRPARTITION density iterations> = 50");
+	param.facQ = 0.0;
+        prmAddParam(prm,"facQ",paramDouble,&param.facQ,
+                                sizeof(double),"facQ","<Volume weight sigma of the partition sum (eq. 12, 32), 0 is the density estimate> = 0");
+#ifdef GDFORCE
+	param.dFacQf = 1.0;
+#else
+	param.dFacQf = 0.0;
+#endif
+	prmAddParam(prm,"dFacQf",paramDouble,&param.dFacQf,
+			sizeof(double),"facQf","<Volume weight sigma_f of the gradients and forces (eq. 23), 0 traditional SPH, 1 geometric density forces> = 1 with GDFORCE, else 0");
+	param.dFacQuplim = 0.0;
+	prmAddParam(prm,"dFacQuplim",paramDouble,&param.dFacQuplim,
+			sizeof(double),"facQuplim","<Volume weight sigma_lim < sigma of the partition sum that caps the correction, 0 is the density estimate> = 0.0");
 	param.bDoGravity = 1;
 	prmAddParam(prm, "bDoGravity", paramBool, &param.bDoGravity,
 		    sizeof(int),"g", "Enable Gravity");
@@ -405,6 +533,10 @@ Main::Main(CkArgMsg* m) {
 	param.dTheta = 0.7;
 	prmAddParam(prm, "dTheta", paramDouble, &param.dTheta,
 		    sizeof(double), "theta", "Opening angle");
+	param.dSoftQuadFrac = 0.3;
+	prmAddParam(prm, "dSoftQuadFrac", paramDouble, &param.dSoftQuadFrac,
+		    sizeof(double), "softq",
+		    "Nodes overlapping the softening with radius up to this fraction of the softening are used as softened quadrupoles, not opened (0 = open them) = 0.3");
 	param.dTheta2 = 0.7;
 	prmAddParam(prm, "dTheta2", paramDouble, &param.dTheta2,
 		    sizeof(double),"theta2",
@@ -509,10 +641,27 @@ Main::Main(CkArgMsg* m) {
 	param.bFastGas = 1;
 	prmAddParam(prm, "bFastGas", paramBool, &param.bFastGas,
 		    sizeof(int),"Fgas", "Fast Gas Method");
-	param.dFracFastGas = 0.1;
+	param.dFracFastGas = 0.2;
 	prmAddParam(prm,"dFracFastGas",paramDouble,&param.dFracFastGas,
 		    sizeof(double),"ffg",
 		    "<Fraction of Active Particles for Fast Gas>");
+	param.nMarkGatherMax = 65536;
+	prmAddParam(prm,"nMarkGatherMax",paramInt,&param.nMarkGatherMax,
+		    sizeof(int),"markg",
+		    "<Most active gas particles whose positions are gathered to mark inverse neighbours locally; above it the tree walk marks them> = 65536");
+	param.iPressureGather = 2;
+	prmAddParam(prm,"iPressureGather",paramInt,&param.iPressureGather,
+		    sizeof(int),"pgather",
+		    "<Pressure pass on passes with few actives: 0 scatter, 1 gather"
+		    " (the actives only), 2 gather shared among the PEs of the"
+		    " process> = 2");
+	param.dFracPressureGather = 0.1;
+	prmAddParam(prm,"dFracPressureGather",paramDouble,&param.dFracPressureGather,
+		    sizeof(double),"fpgather",
+		    "<Gather-only pressure pass when the active gas fraction is below"
+		    " this; with CORRPARTITION the actives' neighbours then keep their"
+		    " last pre-force values (no marking, pre-force on the actives"
+		    " only)> = 0.1");
 	param.dhMinOverSoft = 0.0;
 	prmAddParam(prm,"dhMinOverSoft",paramDouble,&param.dhMinOverSoft,
 		    sizeof(double),"hmin",
@@ -521,12 +670,15 @@ Main::Main(CkArgMsg* m) {
         prmAddParam(prm,"dResolveJeans",paramDouble,&param.dResolveJeans,
                     sizeof(double),"resjeans",
                     "<Fraction of pressure to resolve minimum Jeans mass> = 0.0");
-	param.bViscosityLimiter = 1;
-	prmAddParam(prm,"bViscosityLimiter",paramBool,&param.bViscosityLimiter,
-		    sizeof(int), "vlim","<Viscosity Limiter> = 1");
-	param.iViscosityLimiter = 1;
-	prmAddParam(prm,"iViscosityLimiter",paramInt,&param.iViscosityLimiter,
-		    sizeof(int), "ivlim","<Viscosity Limiter Type> = 1");
+	// The viscosity limiter was removed.  Its parameters are still read so
+	// that old parameter files run; a non-zero value is reported and ignored.
+	// static: the parameter list keeps these addresses (the log reads them).
+	static int bViscosityLimiterRemoved = 0;
+	prmAddParam(prm,"bViscosityLimiter",paramBool,&bViscosityLimiterRemoved,
+		    sizeof(int), "vlim","<removed, ignored>");
+	static int iViscosityLimiterRemoved = 0;
+	prmAddParam(prm,"iViscosityLimiter",paramInt,&iViscosityLimiterRemoved,
+		    sizeof(int), "ivlim","<removed, ignored>");
 	param.bGeometric = 0;
 	prmAddParam(prm,"bGeometric",paramBool,&param.bGeometric,sizeof(int),
 		    "geo","geometric/arithmetic mean to calc Grad(P/rho) = +geo");
@@ -559,6 +711,16 @@ Main::Main(CkArgMsg* m) {
 	param.ddHonHLimit = 0.1;
 	prmAddParam(prm,"ddHonHLimit",paramDouble,&param.ddHonHLimit,
 		    sizeof(double),"dhonh", "<|dH|/H Limiter> = 0.1");
+#ifdef RECONSTRUCTION
+	param.dConstAlpha = 2.0;
+	prmAddParam(prm,"dConstAlpha",paramDouble,&param.dConstAlpha,
+		    sizeof(double),"alpha",
+		    "<Alpha constant in viscosity> = 2.0 (RECONSTRUCTION)");
+	param.dConstBeta = 8.0;
+	prmAddParam(prm,"dConstBeta",paramDouble,&param.dConstBeta,
+		    sizeof(double),"beta",
+		    "<Beta constant in viscosity> = 8.0 (RECONSTRUCTION)");
+#else
 	param.dConstAlpha = 1.0;
 	prmAddParam(prm,"dConstAlpha",paramDouble,&param.dConstAlpha,
 		    sizeof(double),"alpha",
@@ -567,11 +729,134 @@ Main::Main(CkArgMsg* m) {
 	prmAddParam(prm,"dConstBeta",paramDouble,&param.dConstBeta,
 		    sizeof(double),"beta",
 		    "<Beta constant in viscosity> = 2.0");
+#endif
+#ifdef CORRPARTITION_AV
+	param.bVariableAlpha = 1;
+	prmAddParam(prm,"bVariableAlpha",paramBool,&param.bVariableAlpha,
+		    sizeof(int),"valpha",
+		    "<Switch the AV and the linear resistivity with the rate of change of the partition (off: -valpha)> = 1");
+	param.dAlphaMin = 0.3;
+	prmAddParam(prm,"dAlphaMin",paramDouble,&param.dAlphaMin,
+		    sizeof(double),"alphamin",
+		    "<AV alpha where the switch is off> = 0.3");
+	param.dQRateMin = 1e-3;
+	prmAddParam(prm,"dQRateMin",paramDouble,&param.dQRateMin,
+		    sizeof(double),"qratemin",
+		    "<Rate of change of the partition Q per signal-crossing time where the switch starts> = 1e-3");
+	param.dQRateMax = 1e-2;
+	prmAddParam(prm,"dQRateMax",paramDouble,&param.dQRateMax,
+		    sizeof(double),"qratemax",
+		    "<Rate of change of the partition Q per signal-crossing time where the switch is fully on> = 1e-2");
+	param.dTauAlpha = 0.1;
+	prmAddParam(prm,"dTauAlpha",paramDouble,&param.dTauAlpha,
+		    sizeof(double),"taualpha",
+		    "<The switch decays on h/(dTauAlpha vSig)> = 0.1");
+	param.dMagDiffLinMin = 0.0;
+	prmAddParam(prm,"dMagDiffLinMin",paramDouble,&param.dMagDiffLinMin,
+		    sizeof(double),"magdifflinmin",
+		    "<Linear Magnetic Diffusion coefficient where the switch is off> = 0.0");
+#endif
 #ifdef CULLENALPHA
 	param.dConstAlphaMax = 4.0;
 	prmAddParam(prm, "dConstAlphaMax", paramDouble, &param.dConstAlphaMax,
 		    sizeof(double), "AlphaMax", 
 		    "< Cullen and Dehnen Alpha Max constant in viscosity> = 1.0");
+#endif
+#ifdef PHYSVISC
+	param.dPhysViscEta = 0.01;
+	prmAddParam(prm,"dPhysViscEta",paramDouble,&param.dPhysViscEta,
+		    sizeof(double),"PhysViscEta",
+		    "<Physical shear viscosity: kinematic, or alpha of nu = alpha c H with PHYSALPHA> = 0.01");
+	param.dPhysViscXi = 0.0;
+	prmAddParam(prm,"dPhysViscXi",paramDouble,&param.dPhysViscXi,
+		    sizeof(double),"PhysViscXi",
+		    "<Physical bulk viscosity, in the units of dPhysViscEta> = 0.0");
+#endif
+#ifdef MHD
+	param.dMagDiffLin = 0.02;
+	prmAddParam(prm,"dMagDiffLin",paramDouble,&param.dMagDiffLin,
+				sizeof(double),"magdifflin",
+				"<Coefficient on the linear term in Magnetic Diffusion> = 0.02");
+	param.bMHDFluxCorrect = 0;
+	prmAddParam(prm,"bMHDFluxCorrect",paramBool,&param.bMHDFluxCorrect,
+				sizeof(int),"fluxcorrect",
+				"<Periodic boxes: after each global step add the field lambda w (weight -fluxcorrw) that restores the net flux sum V B to its value at the start (comoving, B = a^3/2 B_phys and sqrt(a) sum V B, the flux of a^2 B_phys, is held)> = 0");
+	param.iMHDFluxCorrectWeight = 0;
+	prmAddParam(prm,"iMHDFluxCorrectWeight",paramInt,&param.iMHDFluxCorrectWeight,
+				sizeof(int),"fluxcorrw",
+				"<bMHDFluxCorrect: the correction's weight, 0 = proportional to |B| (each particle's field changes by the same small fraction; the static cleaning removes the divergence it adds), 1 = uniform (divergence-free, also in weak-field gas)> = 0");
+	param.dMagDiffTurb = 0.0;
+	prmAddParam(prm,"dMagDiffTurb",paramDouble,&param.dMagDiffTurb,
+				sizeof(double),"magdiffturb",
+				"<Coefficient on the subgrid turbulent term in Magnetic Diffusion> = 0.0");
+	param.dMagDiffShock = 0.0;
+	prmAddParam(prm,"dMagDiffShock",paramDouble,&param.dMagDiffShock,
+				sizeof(double),"magdiffshock",
+				"<Coefficient on the shock term in Magnetic Diffusion> = 0.0");
+	param.iMagDiffSpeed = 0;
+	prmAddParam(prm,"iMagDiffSpeed",paramInt,&param.iMagDiffSpeed,
+				sizeof(int),"magdiffspeed",
+				"<Signal speed of the linear Magnetic Diffusion term: 0 magnetosonic, 1 Alfven> = 0");
+	param.dMHDCleanFac = 1.0;
+	prmAddParam(prm,"dMHDCleanFac",paramDouble,&param.dMHDCleanFac,
+				sizeof(double),"fch",
+				"<Cleaning factor in cleaning> = 1");
+	param.dMHDPsidecFac = 1.0;
+	prmAddParam(prm,"dMHDPsidecFac",paramDouble,&param.dMHDPsidecFac,
+				sizeof(double),"psidecfac",
+				"<PsidecFac constant in cleaning> = 1");
+	param.bDivBClean = 2;
+	prmAddParam(prm,"bDivBClean",paramInt,&param.bDivBClean,
+				sizeof(int),"bDivBClean",
+				"<Frozen-particle divB cleaning: 0=off, 1=initial doSph only, 2=initial + every iDivBCleanInterval global steps> = 1");
+	param.dDivBCleanTarget = 0.01;
+	prmAddParam(prm,"dDivBCleanTarget",paramDouble,&param.dDivBCleanTarget,
+				sizeof(double),"dDivBCleanTarget",
+				"<Target h|divB|/|B| for divB cleaning> = 0.01");
+	param.nDivBCleanIterMax = 1000;
+	prmAddParam(prm,"nDivBCleanIterMax",paramInt,&param.nDivBCleanIterMax,
+				sizeof(int),"nDivBCleanIterMax",
+				"<Max iterations per divB cleaning pass> = 1000");
+	param.iDivBCleanInterval = 1;
+	prmAddParam(prm,"iDivBCleanInterval",paramInt,&param.iDivBCleanInterval,
+				sizeof(int),"iDivBCleanInterval",
+				"<Do divB cleaning every N global steps> = 1");
+	param.dDivBCleanOverMax = 1.0e30;
+	prmAddParam(prm,"dDivBCleanOverMax",paramDouble,&param.dDivBCleanOverMax,
+				sizeof(double),"dDivBCleanOverMax",
+				"<Cap on per-particle divB overcleaning factor (1=off, large=full)> = 1e30");
+	param.iDivBCleanCrit = 1;
+	prmAddParam(prm,"iDivBCleanCrit",paramInt,&param.iDivBCleanCrit,
+				sizeof(int),"iDivBCleanCrit",
+				"<divB cleaning convergence target: 0=max, 1=mean> = 1");
+	param.dDivBCleanCourant = 0.4;
+	prmAddParam(prm,"dDivBCleanCourant",paramDouble,&param.dDivBCleanCourant,
+				sizeof(double),"dDivBCleanCourant",
+				"<Courant coeff for divB cleaning sub-step> = 0.4");
+	param.dDivBCleanSigma = 1.0;
+	prmAddParam(prm,"dDivBCleanSigma",paramDouble,&param.dDivBCleanSigma,
+				sizeof(double),"dDivBCleanSigma",
+				"<Parabolic psi damping coeff (sigma) for the static divB cleaning; 0.2 lets the waves spread the error before it decays (cosmo box 424 vs 29 iterations)> = 1");
+	param.dDivBCleanLoadMax = 1.6;
+	prmAddParam(prm,"dDivBCleanLoadMax",paramDouble,&param.dDivBCleanLoadMax,
+				sizeof(double),"dDivBCleanLoadMax",
+				"<Largest coupling load of a particle per static divB cleaning sub-step (its own couplings and what it receives, density-weighted); particles above it are slowed, which keeps the cleaning stable (< 2); 0 = no cap> = 1.6");
+	param.bDivBCleanSaveNbr = 1;
+	prmAddParam(prm,"bDivBCleanSaveNbr",paramInt,&param.bDivBCleanSaveNbr,
+				sizeof(int),"bDivBCleanSaveNbr",
+				"<divB cleaning reuses its first pass's neighbour lists and keeps other processes' neighbours as copies for the call (about 4 B per neighbour pair)> = 1");
+	param.iDivBCleanSolver = 1;
+	prmAddParam(prm,"iDivBCleanSolver",paramInt,&param.iDivBCleanSolver,
+				sizeof(int),"iDivBCleanSolver",
+				"<Static divB cleaning solver: 0 = damped cleaning waves (fixed sub-step and damping), 1 = Chebyshev schedule of the sub-step and damping with every particle at the load cap (needs dDivBCleanLoadMax > 0; dDivBCleanCourant and dDivBCleanSigma unused; psi is zero afterwards)> = 1");
+	param.dDivBCleanChebKappa = 0.0;
+	prmAddParam(prm,"dDivBCleanChebKappa",paramDouble,&param.dDivBCleanChebKappa,
+				sizeof(double),"dDivBCleanChebKappa",
+				"<iDivBCleanSolver 1: eigenvalue range (largest/smallest) the Chebyshev schedule damps evenly; wider reaches longer waves but disturbs weak-field gas on the way.  0: per call, 16 times (error at the start)/(target), between 64 and 256> = 0");
+	param.dDivBCleanChebBound = 1.0;
+	prmAddParam(prm,"dDivBCleanChebBound",paramDouble,&param.dDivBCleanChebBound,
+				sizeof(double),"dDivBCleanChebBound",
+				"<iDivBCleanSolver 1: largest eigenvalue assumed, as a fraction of the load cap's bound dDivBCleanLoadMax^2 (1 = the bound itself); if a step would then raise the magnetic energy the bound itself is used from there on> = 1");
 #endif
 	param.dConstGamma = 5.0/3.0;
 	prmAddParam(prm,"dConstGamma",paramDouble,&param.dConstGamma,
@@ -593,11 +878,11 @@ Main::Main(CkArgMsg* m) {
 #ifdef DIFFUSIONPRICE
 	param.dThermalDiffusionCoeff = 1;
 #else
-	param.dThermalDiffusionCoeff = 0;
+	param.dThermalDiffusionCoeff = 0.1;
 #endif
 	prmAddParam(prm,"dThermalDiffusionCoeff",paramDouble,
 		    &param.dThermalDiffusionCoeff, sizeof(double),"thermaldiff",
-				"<Coefficient in Thermal Diffusion> = 0.0");
+				"<Coefficient in Thermal Diffusion> = 0.1 (1 with DIFFUSIONPRICE)");
 	param.bConstantDiffusion = 0;
 	prmAddParam(prm,"bConstantDiffusion",paramBool,&param.bConstantDiffusion,
 				sizeof(int),"constdiff", "<Constant Diffusion BC> = +constdiff");
@@ -608,13 +893,17 @@ Main::Main(CkArgMsg* m) {
 	param.bSphStep = 1;
 	prmAddParam(prm,"bSphStep",paramBool,&param.bSphStep,sizeof(int),
 		    "ss","<SPH timestepping>");
-	param.bViscosityLimitdt = 0;
+	static int bViscosityLimitdtRemoved = 0;
 	prmAddParam(prm,"bViscosityLimitdt",paramBool,
-		    &param.bViscosityLimitdt,sizeof(int),
-		    "vlim","<Balsara Viscosity Limit dt> = 0");
+		    &bViscosityLimitdtRemoved,sizeof(int),
+		    "vlim","<removed, ignored>");
 	param.dEtaCourant = 0.4;
 	prmAddParam(prm,"dEtaCourant",paramDouble,&param.dEtaCourant,
 		    sizeof(double),"etaC", "<Courant criterion> = 0.4");
+	param.dEtaStiff = 1.0;
+	prmAddParam(prm,"dEtaStiff",paramDouble,&param.dEtaStiff,
+		    sizeof(double),"etaStiff",
+		    "<ISPH stiffness step: dt <= dEtaStiff/omega of a particle's own faces, 0 = off> = 1.0");
 	param.dEtauDot = 0.25;
 	prmAddParam(prm,"dEtauDot",paramDouble,&param.dEtauDot,
 		    sizeof(double),"etau", "<uDot criterion> = 0.25");
@@ -622,6 +911,10 @@ Main::Main(CkArgMsg* m) {
         prmAddParam(prm,"nTruncateRung",paramInt,&param.nTruncateRung,
 		    sizeof(int),"nTR",
 		    "<number of MaxRung particles to delete MaxRung> = 0");
+	param.bSingleStep = 0;
+	prmAddParam(prm, "bSingleStep", paramBool, &param.bSingleStep,
+		    sizeof(int), "sstep",
+		    "Single stepping: all particles use the same timestep");
 
 	param.bStarForm = 0;
 	prmAddParam(prm,"bStarForm",paramBool,&param.bStarForm,sizeof(int),
@@ -660,6 +953,19 @@ Main::Main(CkArgMsg* m) {
 	prmAddParam(prm,"dThermalCond2SatCoeff",paramDouble,&param.dThermalCond2SatCoeff,
 				sizeof(double),"thermalcond2sat",
 				"<Coefficient in Saturated Thermal Conductivity 2, e.g. 0.5 > = 0.5");
+#ifdef SUPERBUBBLE
+	param.bThermalCondLinearCodeUnits = 0;
+	prmAddParam(prm,"bThermalCondLinearCodeUnits",paramBool,
+				&param.bThermalCondLinearCodeUnits,sizeof(int),
+				"thermalcondlinearcodeunits",
+				"<Conductivity dThermalCondCoeff constant in code units: no unit conversion, u^2.5, saturation or minimum temperature> = 0");
+#endif
+#ifdef HYPCOND
+	param.dThermalCondTau = 1.0;
+	prmAddParam(prm,"dThermalCondTau",paramDouble,&param.dThermalCondTau,
+				sizeof(double),"thermalcondtau",
+				"<Relaxation time of the conductive heat flux in units of kappa/(rho c^2): the flux propagates at c/sqrt(dThermalCondTau)> = 1");
+#endif
 
         param.bDoExternalForce = 0;
         prmAddParam(prm, "bDoExternalForce", paramBool, &param.bDoExternalForce,
@@ -671,6 +977,9 @@ Main::Main(CkArgMsg* m) {
             sizeof(int), "bDoExternalGravity", "<Apply external gravity field to particles> = 0");
 
        param.externalForce.AddParams(prm);
+#ifdef OUTURBDRIVER
+       param.outurb.AddParams(prm);
+#endif
 
 #ifdef COLLISION
        param.bCollision = 0;
@@ -697,6 +1006,43 @@ Main::Main(CkArgMsg* m) {
         prmAddParam(prm,"iSIDMSelect",paramInt, &param.iSIDMSelect, sizeof(int),
                  "iSIDMSelect","SIDM version (0 off, 1 constant, 2 classical, 3 resonant)");
 
+#ifdef FDM
+        param.bFDM = 0;
+        prmAddParam(prm, "bFDM", paramBool, &param.bFDM, sizeof(int),
+                    "bFDM", "<Fuzzy dark matter quantum pressure on dark particles> = 0");
+        param.dFDMMass_eV = 1e-22;
+        prmAddParam(prm, "dFDMMass_eV", paramDouble, &param.dFDMMass_eV,
+                    sizeof(double), "dFDMMass_eV", "<FDM boson mass in eV> = 1e-22");
+        param.dEtaFDM = 0.3;
+        prmAddParam(prm, "dEtaFDM", paramDouble, &param.dEtaFDM,
+                    sizeof(double), "dEtaFDM",
+                    "<FDM timestep dt = dEtaFDM a^2 h^2 m/hbar; 0 = off> = 0.3");
+        param.nSmoothFDM = 0;
+        prmAddParam(prm, "nSmoothFDM", paramInt, &param.nSmoothFDM, sizeof(int),
+                    "nSmoothFDM", "<FDM neighbour number, separate from the gas nSmooth; 0 = nSmooth> = 0");
+        param.dFDMFacQf = 0.5;
+        prmAddParam(prm, "dFDMFacQf", paramDouble, &param.dFDMFacQf,
+                    sizeof(double), "dFDMFacQf",
+                    "<FDM gradient volume weight as dFacQf: 1 m_j/rho_j, 0.5 AX Theta=sqrt(rho), 0 m_j/rho_i> = 0.5");
+        param.iFDMHMode = 0;
+        prmAddParam(prm, "iFDMHMode", paramInt, &param.iFDMHMode, sizeof(int),
+                    "iFDMHMode", "<FDM h: 0 nSmoothFDM nearest, 1 rho h^3 = 3 nSmoothFDM m/(32 pi) by Newton, 2 as 1 + Omega (with bFDMSoftH the gravity zeta term)> = 0");
+        param.bFDMDiss = 1;
+        prmAddParam(prm, "bFDMDiss", paramBool, &param.bFDMDiss, sizeof(int),
+                    "bFDMDiss", "<FDM Hopkins-type dissipation on approaching pairs (slope-limited reconstructed velocity jump); removed kinetic energy into e (.fdme), which acts as the pressure (2/3) rho e> = 1");
+        param.dFDMDissAlpha = 1.0;
+        prmAddParam(prm, "dFDMDissAlpha", paramDouble, &param.dFDMDissAlpha,
+                    sizeof(double), "dFDMDissAlpha",
+                    "<FDM dissipation strength: face pressure alpha rho_bar c |w|/2 (1 = Rusanov, about the gas AV with alpha 1)> = 1");
+        param.dFDMDissCap = 0.25;
+        prmAddParam(prm, "dFDMDissCap", paramDouble, &param.dFDMDissCap,
+                    sizeof(double), "dFDMDissCap",
+                    "<FDM dissipation cap: face pressure at most dFDMDissCap x the quantum stress along the pair> = 0.25");
+        param.bFDMSoftH = 0;
+        prmAddParam(prm, "bFDMSoftH", paramBool, &param.bFDMSoftH, sizeof(int),
+                    "bFDMSoftH", "<Dark softening = FDM h, set after the density pass and before gravity (needs iFDMHMode 1 or 2; 2 adds the zeta term)> = 0");
+#endif
+
 	//
 	// Output parameters
 	//
@@ -722,7 +1068,7 @@ Main::Main(CkArgMsg* m) {
 	param.nIOProcessor = 0;
 	prmAddParam(prm,"nIOProcessor",paramInt,&param.nIOProcessor,
 		    sizeof(int), "npio",
-		    "number of simultaneous I/O processors = 0 (all)");
+		    "number of simultaneous I/O processors = 0 (one per process)");
 	param.achInFile[0] = '\0';
 	prmAddParam(prm,"achInFile",paramString,param.achInFile,
 		    256, "I", "input file name (or base file name)");
@@ -760,7 +1106,7 @@ Main::Main(CkArgMsg* m) {
 	prmAddParam(prm, "bLiveViz", paramInt,&param.bLiveViz, sizeof(int),
 		    "liveviz", "enable real-time simulation render support (disabled)");
 
-	param.bUseCkLoopPar = 0;
+	param.bUseCkLoopPar = 1;
 	prmAddParam(prm, "bUseCkLoopPar", paramBool,&param.bUseCkLoopPar, sizeof(int),
 		    "useckloop", "enable CkLoop to parallelize within node");
 
@@ -789,6 +1135,12 @@ Main::Main(CkArgMsg* m) {
         param.nGpuMinParts = 1000;
         prmAddParam(prm, "nGpuMinParts", paramInt, &param.nGpuMinParts,
                     sizeof(int),"gpup", "Min particles on rung to trigger GPU (default: 1000)");
+#ifdef CUDACOOL
+        param.nGpuGasMinParts = 200;
+        prmAddParam(prm, "nGpuGasMinParts", paramInt, &param.nGpuGasMinParts,
+                    sizeof(int), "gpugp",
+                    "<Min gas particles to cool on a piece to integrate its cooling on the GPU> = 200");
+#endif
         param.bGpuMemLogger = 0;
         prmAddParam(prm, "bGpuMemLogger", paramBool, &param.bGpuMemLogger,
                     sizeof(int), "gpumemlog",
@@ -815,35 +1167,77 @@ Main::Main(CkArgMsg* m) {
 	particlesPerChare = 0;
 	prmAddParam(prm, "nPartPerChare", paramInt, &particlesPerChare,
             sizeof(int),"ppc", "Average number of particles per TreePiece");
-	bucketSize = 12;
+	bucketSize = 24;
 	prmAddParam(prm, "nBucket", paramInt, &bucketSize,
-		    sizeof(int),"b", "Particles per Bucket (default: 12)");
+		    sizeof(int),"b", "Particles per Bucket (default: 24)");
 	_numChunks = 1;
 	prmAddParam(prm, "nChunks", paramInt, &_numChunks,
 		    sizeof(int),"c", "Chunks per TreePiece (default: 1)");
-	_yieldPeriod=5;
+	bLBInactiveLoad = 1;
+	prmAddParam(prm, "bLBInactiveLoad", paramBool, &bLBInactiveLoad,
+		    sizeof(int), "lbinact",
+		    "<Keep the measured load of pieces without active particles on a rung> = 1");
+	dLBMoveCost = 2e-3;
+	prmAddParam(prm, "dLBMoveCost", paramDouble, &dLBMoveCost,
+		    sizeof(double), "lbmc",
+		    "<Load balancing keeps the placement unless the largest predicted PE load drops by more than this time (s) per piece the busiest PE sends or receives; 0: always move> = 2e-3");
+	dLBActiveCap = 1.5;
+	prmAddParam(prm, "dLBActiveCap", paramDouble, &dLBActiveCap,
+		    sizeof(double), "lbcap",
+		    "<Load balancing places at most this many times the mean number of pieces per PE in one PE's stretch of active pieces, and moves pieces without active particles off PEs above it; lifted in force substeps with most pieces active; 0: no cap> = 1.5");
+	bWorkDD = 1;
+	prmAddParam(prm, "bWorkDD", paramBool, &bWorkDD,
+		    sizeof(int), "wdd",
+		    "<Oct domain decomposition uses the measured work per big step of the particles (dWorkDDCap)> = 1");
+	dWorkDDCap = 0.25;
+	prmAddParam(prm, "dWorkDDCap", paramDouble, &dWorkDDCap,
+		    sizeof(double), "wddcap",
+		    "<With bWorkDD, keep the particle-count domains and split only the domains with more work per big step than this fraction of the work per PE; 0 balances the work of all domains> = 0.25");
+	nWorkDDFloor = 1;
+	prmAddParam(prm, "nWorkDDFloor", paramInt, &nWorkDDFloor,
+		    sizeof(int), "wddfloor",
+		    "<With bWorkDD, smallest domain in buckets that a split for work makes; 0 is the number of PEs per process> = 1");
+	dWorkDDReserve = 0.4;
+	prmAddParam(prm, "dWorkDDReserve", paramDouble, &dWorkDDReserve,
+		    sizeof(double), "wddres",
+		    "<With bWorkDD and dWorkDDCap, fraction of the pieces kept free of the particle-count domains for the work splits> = 0.4");
+	_yieldPeriod=3;
 	prmAddParam(prm, "nYield", paramInt, &_yieldPeriod,
-		    sizeof(int),"y", "Yield Period (default: 5)");
+		    sizeof(int),"y", "Yield Period (default: 3)");
+	_nTPReplicas=0;
+	prmAddParam(prm, "nTPReplicas", paramInt, &_nTPReplicas,
+		    sizeof(int),"ntprep", "Number of TreePiece replicas (default: 0 = off)");
 	param.cacheLineDepth=4;
 	prmAddParam(prm, "nCacheDepth", paramInt, &param.cacheLineDepth,
 		    sizeof(int),"d", "Cache Line Depth (default: 4)");
 	_prefetch=true;
 	prmAddParam(prm, "bPrefetch", paramBool, &_prefetch,
 		    sizeof(int),"f", "Enable prefetching in the cache (default: ON)");
+	_gravPartShare = 1;
+	prmAddParam(prm, "bGravPartShare", paramBool, &_gravPartShare,
+		    sizeof(int),"gpshare", "Fetch a remote bucket's gravity particles once per process, not once per PE (default: ON)");
 	cacheSize = 100000000;
 	prmAddParam(prm, "nCacheSize", paramInt, &cacheSize,
 		    sizeof(int),"cs", "Size of cache (IGNORED)");
-	domainDecomposition=SFC_peano_dec;
+	domainDecomposition=Oct_dec;
         peanoKey=0;
 	prmAddParam(prm, "nDomainDecompose", paramInt, &domainDecomposition,
 		    sizeof(int),"D", "Kind of domain decomposition of particles");
-	param.dFracNoDomainDecomp = 0.0;
+	param.dFracNoDomainDecomp = 0.2;
 	prmAddParam(prm, "dFracNoDomainDecomp", paramDouble,
 		    &param.dFracNoDomainDecomp, sizeof(double),"fndd",
-		    "Fraction of active particles for no new DD = 0.0");
+		    "Fraction of active particles for no new DD = 0.2");
+	param.dFracNoTPReplication = 0.05;
+	prmAddParam(prm, "dFracNoTPReplication", paramDouble,
+		    &param.dFracNoTPReplication, sizeof(double),"fntpr",
+		    "Fraction of active particles below which TP replication is skipped = 0.05");
 	param.bConcurrentSph = 1;
 	prmAddParam(prm, "bConcurrentSph", paramBool, &param.bConcurrentSph,
 		    sizeof(int),"consph", "Enable SPH running concurrently with Gravity");
+	param.bNodeShuffle = 1;
+	prmAddParam(prm, "bNodeShuffle", paramBool, &param.bNodeShuffle,
+		    sizeof(int),"nodeshuffle",
+		    "Aggregate domain decomposition particle exchange per node = +nodeshuffle");
         // Recognize (and ignore) gasoline compatibility parameters.
         static int iDummy = 0;
 	prmAddParam(prm, "bRestart", paramBool, &iDummy,
@@ -857,11 +1251,46 @@ Main::Main(CkArgMsg* m) {
 	prmAddParam(prm, "bVRungStat", paramBool, &iDummy,
                     sizeof(int), "vrungstat", "(IGNORED)");
 
+	param.bCoolCkLoop = 1;
+	prmAddParam(prm, "bCoolCkLoop", paramBool, &param.bCoolCkLoop,
+		    sizeof(int), "coolckloop",
+		    "<Share each piece's cooling among the PEs of its process with CkLoop (needs +useckloop)> = 1");
+	param.bFuseSubsteps = 1;
+	prmAddParam(prm, "bFuseSubsteps", paramBool, &param.bFuseSubsteps,
+		    sizeof(int), "fusesub",
+		    "<Run the particle updates between the force calculations of a substep in three broadcasts> = 1");
+	param.nMaxStaleKeys = 32;
+	prmAddParam(prm, "nMaxStaleKeys", paramInt, &param.nMaxStaleKeys,
+		    sizeof(int), "nstale",
+		    "<Push-gravity substeps in a row that keep the particle keys and order (no new keys, no re-sort; the tree is rebuilt on the old keys from the current positions)> = 32");
+	param.bFBCkLoop = 1;
+	prmAddParam(prm, "bFBCkLoop", paramBool, &param.bFBCkLoop,
+		    sizeof(int), "fbckloop",
+		    "<Share each piece's stellar feedback among the PEs of its process with CkLoop (needs +useckloop)> = 1");
+	param.bShareSmoothWalk = 1;
+	prmAddParam(prm, "bShareSmoothWalk", paramBool, &param.bShareSmoothWalk,
+		    sizeof(int), "swck",
+		    "<Share the bucket walks of the density, marking and pressure (-pgather 2) passes among idle PEs of the process with CkLoop (needs +useckloop)> = 1");
+	param.bCompactSph = 1;
+	prmAddParam(prm, "bCompactSph", paramBool, &param.bCompactSph,
+		    sizeof(int), "compactsph",
+		    "<The pre-force and pressure passes send other processes and PEs only the particle fields they read and write back> = 1");
+	param.nBallQueryMax = 100000;
+	prmAddParam(prm, "nBallQueryMax", paramInt, &param.nBallQueryMax,
+		    sizeof(int), "bqmax",
+		    "<Most active gas particles for which the pre-force and gather pressure passes ask each other process once for the neighbours inside their balls, instead of fetching nodes and buckets; 0: off> = 100000");
+
+	gravActiveBox = 1;
+	prmAddParam(prm, "bGravActiveBox", paramBool, &gravActiveBox,
+		    sizeof(int), "actbox",
+		    "<Gravity opening tests on the box of each target node's active particles instead of its bounding box> = 1");
 #ifdef PUSH_GRAVITY
-        param.dFracPushParticles = 0.0;
-	prmAddParam(prm, "dFracPush", paramDouble,
-		    &param.dFracPushParticles, sizeof(double),"fPush",
-		    "Maximum proportion of active to total particles for push-based force evaluation = 0.0");
+        param.dPushPerProcess = 500;
+	prmAddParam(prm, "dPushPerProcess", paramDouble, &param.dPushPerProcess, sizeof(double), "pushpp",
+		    "<Push gravity while active particles are fewer than this many per process; 0: off> = 500");
+	param.dPushActives = 40000;
+	prmAddParam(prm, "dPushActives", paramDouble, &param.dPushActives, sizeof(double), "pushact",
+		    "<From 16 processes up, push gravity while active particles are fewer than this many (instead of -pushpp per process); 0: -pushpp at any process count> = 40000");
 #endif
 
 
@@ -991,6 +1420,8 @@ Main::Main(CkArgMsg* m) {
                   << "restart from checkpoint is done with ++restart."
                   << endl;
             }
+        if(!prmSpecified(prm, "bEpsAccH"))
+            param.bEpsAccH = !param.bDoGravity;
         if(prmSpecified(prm, "bDoSelfGravity")) {
             ckerr << "WARNING: ";
             ckerr << "bDoSelfGravity parameter ignored; "
@@ -1021,9 +1452,18 @@ Main::Main(CkArgMsg* m) {
 	/* set readonly/global variables */
 	theta = param.dTheta;
         thetaMono = theta*theta*theta*theta;
+	dSoftQuadFrac = param.dSoftQuadFrac;
 	dExtraStore = param.dExtraStore;
+	bNodeShuffle = param.bNodeShuffle;
 	dMaxBalance = param.dMaxBalance;
 	dGlassDamper = param.dGlassDamper;
+#ifdef SUPERBUBBLE
+	bThermalCondLinear = param.bThermalCondLinearCodeUnits;
+#endif
+#ifdef ISOR
+	dDiskHr = param.dDiskHr;
+	dDiskq = param.dDiskq;
+#endif
 	_cacheLineDepth = param.cacheLineDepth;
 	verbosity = param.iVerbosity;
 	nIOProcessor = param.nIOProcessor;
@@ -1031,6 +1471,9 @@ Main::Main(CkArgMsg* m) {
   bUseCkLoopPar = param.bUseCkLoopPar;
 #else
   bUseCkLoopPar = 0;
+#endif
+#ifdef CUDACOOL
+  nGpuGasMinParts = param.nGpuGasMinParts;
 #endif
   if (bUseCkLoopPar) {
     CkPrintf("Using CkLoop %d\n", param.bUseCkLoopPar);
@@ -1063,6 +1506,12 @@ Main::Main(CkArgMsg* m) {
 	    param.iLogInterval = 1;
 	    }
 	    
+#ifdef MHD
+	if (param.bMHDFluxCorrect && !param.bPeriodic) {
+	    ckerr << "WARNING: bMHDFluxCorrect reset to 0: the net flux is conserved only in a periodic box\n";
+	    param.bMHDFluxCorrect = 0;
+	    }
+#endif
 	if (param.bPhysicalSoft) {
 	    if (!param.csm->bComove) {
 		ckerr << "WARNING: bPhysicalSoft reset to 0 for non-comoving (bComove == 0)\n";
@@ -1096,6 +1545,12 @@ Main::Main(CkArgMsg* m) {
 	    CkPrintf("WARNING: nReplicas set to zero value for periodic!\n");
 	    }
 	/*
+	 ** The CORRPARTITION ball gathers keep at most nSmoothMax neighbours:
+	 ** 50 nSmooth unless given.
+	 */
+	if (!prmSpecified(prm,"nSmoothMax"))
+	    param.nSmoothMax = 50*param.nSmooth;
+	/*
 	 ** Determine the period of the box that we are using.
 	 ** Set the new d[xyz]Period parameters which are now used instead
 	 ** of a single dPeriod, but we still want to have compatibility
@@ -1120,6 +1575,11 @@ Main::Main(CkArgMsg* m) {
 	if (param.vPeriod.x == 0) param.vPeriod.x = 1.0e38;
 	if (param.vPeriod.y == 0) param.vPeriod.y = 1.0e38;
 	if (param.vPeriod.z == 0) param.vPeriod.z = 1.0e38;
+#ifdef OUTURBDRIVER
+	if (!param.bPeriodic)
+	    CkAbort("OUturb: turbulence driving needs bPeriodic = 1\n");
+	param.outurb.dBoxSize = param.vPeriod.x;
+#endif
 	if(!param.bPeriodic) {
 	    param.nReplicas = 0;
 	    param.fPeriod = 1.0e38;
@@ -1153,8 +1613,11 @@ Main::Main(CkArgMsg* m) {
 	    ckerr << "WARNING: ";
 	    ckerr << "bGeometric parameter ignored." << endl;
 	    }
-	if (prmSpecified(prm,"bViscosityLimiter")) {
-	    if (!param.bViscosityLimiter) param.iViscosityLimiter=0;
+	if(bViscosityLimiterRemoved || iViscosityLimiterRemoved
+	   || bViscosityLimitdtRemoved) {
+	    ckerr << "WARNING: ";
+	    ckerr << "the viscosity limiter was removed: bViscosityLimiter, "
+		  << "iViscosityLimiter and bViscosityLimitdt are ignored." << endl;
 	    }
 
 	if(prmSpecified(prm, "iGasModel")) {
@@ -1193,6 +1656,30 @@ Main::Main(CkArgMsg* m) {
             ckerr << endl;
             CkAbort("Bad value for dConstGamma");
             }
+        if(param.iPressureGather < 0 || param.iPressureGather > 2)
+            CkAbort("Bad value for iPressureGather");
+#ifdef HYPCOND
+        if(param.dThermalCondTau <= 0.0)
+            CkAbort("dThermalCondTau must be greater than 0");
+#endif
+#ifdef MHD
+        if (param.iDivBCleanInterval < 1) param.iDivBCleanInterval = 1;
+        // The static cleaning's wave: Courant 0.4 is stable, 0.8 diverged
+        // (cosmo box, sigma 1)
+        if (param.bDivBClean && param.dDivBCleanCourant > 0.5) {
+            ckerr << "WARNING: dDivBCleanCourant " << param.dDivBCleanCourant
+                  << " > 0.5: lowered to 0.5 (the static cleaning's wave diverged at 0.8)" << endl;
+            param.dDivBCleanCourant = 0.5;
+            }
+        // Keep the parabolic damping of the static divB cleaning stable.
+        if (param.bDivBClean && param.dDivBCleanSigma > 0.0 &&
+            param.dDivBCleanCourant*param.dDivBCleanSigma > 1.0) {
+            double dCleanCourantOld = param.dDivBCleanCourant;
+            param.dDivBCleanCourant = 0.9/param.dDivBCleanSigma;
+            ckerr << "WARNING: dDivBCleanCourant*dDivBCleanSigma > 1: lowered dDivBCleanCourant "
+                  << dCleanCourantOld << " -> " << param.dDivBCleanCourant << endl;
+            }
+#endif
         
 	if(prmSpecified(prm, "bBulkViscosity")) {
 	    ckerr << "WARNING: ";
@@ -1291,12 +1778,29 @@ Main::Main(CkArgMsg* m) {
             *param.dGmPerCcUnit*pow(param.dKpcUnit*KPCCM,2.0)
             /param.dSecUnit;
 #else
+#ifdef BAROTROPIC
+        // Using the superbubble parameters for less clutter in implementation of barotropic EOS for MHD collapse case
+        param.dThermalCondCoeffCode = (5.0279933*1e18/param.dMsolUnit)/(pow(3.24077929/param.dKpcUnit,3));  // RHO_C for barotropic EOS in MHD collapse test [msolpc^-3];
+        param.dThermalCond2CoeffCode = ((0.2*1e-17*3.24077929/param.dKpcUnit)*param.dSecUnit); //// c_(s,0) for barotropic EOS in MHD collapse test (m/s);
+        param.dEvapCoeffCode = 0;  
+#else
+#ifdef SPIN
+	param.dThermalCondCoeffCode = 0.0;
+	param.dThermalCond2CoeffCode = 0.1; //// isothermal disk scale height;
+	param.dEvapCoeffCode = 0.0;
+#else
         param.dThermalCondCoeffCode = 0;
         param.dThermalCond2CoeffCode = 0;
         param.dEvapCoeffCode = 0;
 #endif
+#endif
+#endif
 		}
 
+#ifdef SUPERBUBBLE
+        if (param.bThermalCondLinearCodeUnits)
+            param.dThermalCondCoeffCode = param.dThermalCondCoeff;
+#endif
 #ifndef DIFFUSION
         CkMustAssert(!prmSpecified(prm,"dMetalDiffusionCoeff"), "Metal Diffusion Rate specified but not compiled for\nUse -DDIFFUSION during compilation\n");
 #endif
@@ -1411,9 +1915,9 @@ Main::Main(CkArgMsg* m) {
 	smoothProxy = CProxy_LvArray::ckNew(opts);
 	// Create an array for the gravity reductions
 	gravityProxy = CProxy_LvArray::ckNew(opts);
-
+	coolMgrProxy = CProxy_CoolingMgr::ckNew();
 #ifdef PUSH_GRAVITY
-        ckMulticastGrpId = CProxy_CkMulticastMgr::ckNew();
+	pushGravityMgrProxy = CProxy_PushGravityMgr::ckNew();
 #endif
 
         peTreeMergerProxy = CProxy_PETreeMerger::ckNew();
@@ -1445,7 +1949,10 @@ Main::Main(CkArgMsg* m) {
 	CProxy_DataManager dataManager = CProxy_DataManager::ckNew(pieces);
 	dataManagerID = dataManager;
         dMProxy = dataManager;
+	CProxy_TreePieceReplica tpReplica = CProxy_TreePieceReplica::ckNew();
+	tpReplicaProxy = tpReplica;
   nodeLBMgrProxy = CProxy_IntraNodeLBManager::ckNew(1,pieces.ckLocMgr()->getGroupID());
+  sfcDistHelperProxy = CProxy_SFCDistHelper::ckNew();
 
 	streamingProxy = pieces;
 
@@ -1466,11 +1973,20 @@ Main::Main(CkArgMsg* m) {
 /// This is only called when restarting from a checkpoint.
 ///
 Main::Main(CkMigrateMessage* m) : CBase_Main(m) {
+    bufferMainOutput();
     args = (CkArgMsg *)malloc(sizeof(*args));
     args->argv = CmiCopyArgs(((CkArgMsg *) m)->argv);
     mainChare = thishandle;
     bIsRestarting = 1;
+    iCoolTimeGen = 0;
+    bBFieldFromFile = 0;   // checkpoint holds the evolved variable already
+    bSphStepZero = 0;
+    iDivBCleanStepCount = 0;
+    dDivBCleanDtMin = 1.0;
     bHaveAlpha = 1;
+#ifdef OUTURBDRIVER
+    outurb = NULL;
+#endif
     CkPrintf("Main(CkMigrateMessage) called\n");
     sorter = CProxy_Sorter::ckNew(0);
     }
@@ -1679,25 +2195,121 @@ inline int Main::nextMaxRungIncDF(int nextMaxRung)
     return nextMaxRung;
 }
 
+#ifdef CUDA
+/// @brief Path iPathTest lost (its mean is the larger) on a rung where both
+/// paths ran with at most half (CPU) or at least twice (GPU) nActive
+/// actives: the CPU's time grows faster with the actives than the GPU's.
+bool GravPathChoice::lostElsewhere(int iPathTest, int64_t nActive) const
+{
+    for(int r = 0; r <= MAXRUNG; r++) {
+        const double *tm = tMean[r];
+        if(tm[0] == 0.0 || tm[1] == 0.0 || tm[iPathTest] <= tm[1-iPathTest])
+            continue;
+        const int64_t n = nAct[r][iPathTest];
+        if(iPathTest == 0 ? 2*n <= nActive : n >= 2*nActive)
+            return true;
+    }
+    return false;
+}
+
+/// @brief The CPU was faster on a rung where both paths ran with at least
+/// half nActive actives.
+bool GravPathChoice::cpuWonWith(int64_t nActive) const
+{
+    for(int r = 0; r <= MAXRUNG; r++) {
+        const double *tm = tMean[r];
+        if(tm[0] > 0.0 && tm[1] > 0.0 && tm[0] < tm[1]
+           && 2*nAct[r][0] >= nActive)
+            return true;
+    }
+    return false;
+}
+
+/// @brief The path of the next gravity call on rung iRung with nActive
+/// actives (0: CPU, 1: GPU): first the GPU, then the CPU, unless one lost
+/// elsewhere (lostElsewhere()) or the CPU try may be long (the GPU took
+/// more than tCpuTryMax and cpuWonWith() fails); then the faster one,
+/// trying the other one every nTry[iRung] calls when it was close or the
+/// actives changed.
+int GravPathChoice::choose(int iRung, int64_t nActive)
+{
+    bTry = false;
+    nActCur = nActive;
+    const double *tm = tMean[iRung];
+    if(tm[1] == 0.0 && !lostElsewhere(1, nActive))
+        return 1;
+    if(tm[0] == 0.0 && !lostElsewhere(0, nActive)
+       && (tm[1] == 0.0 || tm[1] <= tCpuTryMax || cpuWonWith(nActive)))
+        return 0;
+    if(tm[0] == 0.0 || tm[1] == 0.0)     // the other path not tried
+        return tm[0] > 0.0 ? 0 : 1;
+    const int p = iPath[iRung];
+    if(++nSinceTry[iRung] >= nTry[iRung]) {
+        nSinceTry[iRung] = 0;
+        const int64_t nLo = std::min(nActive, nAct[iRung][1-p]);
+        const int64_t nHi = std::max(nActive, nAct[iRung][1-p]);
+        if(tm[1-p] < 1.5*tm[p] || nHi > 2*std::max<int64_t>(nLo, 1)) {
+            bTry = true;
+            return 1 - p;
+        }
+    }
+    return p;
+}
+
+/// @brief Record the phase time t of a call on path iPathUsed: a try of the
+/// other path replaces its mean, a call on the rung's path updates it.  The
+/// rung switches path when the other one is more than 5% faster.
+void GravPathChoice::record(int iRung, int iPathUsed, double t)
+{
+    double &tm = tMean[iRung][iPathUsed];
+    tm = (bTry || tm == 0.0) ? t : 0.7*tm + 0.3*t;
+    nAct[iRung][iPathUsed] = nActCur;
+    const int p = iPath[iRung];
+    if(tMean[iRung][1-p] > 0.0 && tMean[iRung][1-p] < 0.95*tMean[iRung][p]) {
+        iPath[iRung] = 1 - p;
+        nTry[iRung] = nTryMin;
+        nSinceTry[iRung] = 0;
+    }
+    else if(bTry)
+        nTry[iRung] = std::min(2*nTry[iRung], nTryMax);
+    bTry = false;
+}
+
+/// @brief Print the gravity times of the processes (the maxima over the
+/// processes of DataManager::gravityRecord()): this call, and the mean on
+/// the CPU, on the GPU and on the faster path of each process, which a
+/// choice per process would give.
+static void gravPathReport(CkReductionMsg *msg, int iRung)
+{
+    if(msg->getSize() != DataManager::nGravRecord*sizeof(double))
+        return;
+    const double *rec = (const double *)msg->getData();
+    CkPrintf("Gravity per process (rung %d): slowest %g s, at most %.0f actives; slowest mean CPU %g GPU %g s, on each process's faster path %g s\n",
+             iRung, rec[3], rec[4], rec[0], rec[1], rec[2]);
+}
+#endif
+
 /// @brief wait for gravity in the case of concurrent SPH
 inline void Main::waitForGravity(const CkCallback &cb, double startTime,
                                  int activeRung) 
 {
     if(param.bConcurrentSph && param.bDoGravity) {
-#ifdef PUSH_GRAVITY
-      if(bDoPush){
-        CkWaitQD();
-      }
-      else{
+        CkReductionMsg *msgGrav = (CkReductionMsg *)cb.thread_delay();
+#ifdef CUDA
+        if(iGravPathPending >= 0)
+            gravPathReport(msgGrav, activeRung);
 #endif
-        CkFreeMsg(cb.thread_delay());
-#ifdef PUSH_GRAVITY
-      }
-#endif
+        CkFreeMsg(msgGrav);
     }
         double tGrav = CkWallTimer()-startTime;
         timings[activeRung].tGrav += tGrav;
         CkPrintf("Calculating gravity and SPH took %g seconds.\n", tGrav);
+#ifdef CUDA
+        if(iGravPathPending >= 0) {
+            gravPath.record(activeRung, iGravPathPending, tGrav);
+            iGravPathPending = -1;
+        }
+#endif
 #ifdef SELECTIVE_TRACING
         turnProjectionsOff();
 #endif
@@ -1778,7 +2390,9 @@ void Main::advanceBigCollStep(int iStep) {
 
       CkAssert(nextMaxRung <= MAXRUNG); // timesteps WAY too short
  
-      if(verbosity)
+      // Once per big step: a global round, which would hold up every
+      // substep.
+      if(verbosity > 1 || (verbosity && currentStep == 0))
 	  memoryStats();
       // Opening Kick
       CkCallback cbNull(CkCallback::invalid); // Nothing to wait for
@@ -1883,7 +2497,7 @@ void Main::advanceBigCollStep(int iStep) {
 	memoryStats();
 
     /***** Resorting of particles and Domain Decomposition *****/
-    domainDecomp(activeRung);
+    domainDecomp(activeRung, false, nextMaxRung);
 
     if(verbosity > 1)
 	memoryStats();
@@ -1918,6 +2532,7 @@ void Main::advanceBigCollStep(int iStep) {
     timings[activeRung].tCache += tCache;
     if(verbosity)
         CkPrintf("Finish NodeCache took %g seconds.\n", tCache);
+    flushMainOutput(false);
 
 #ifdef CHECK_TIME_WITHIN_BIGSTEP
     if(param.iWallRunTime > 0 && ((CkWallTimer()-wallTimeStart) > param.iWallRunTime*60.)){
@@ -1935,35 +2550,35 @@ void Main::advanceBigCollStep(int iStep) {
 
 /// @brief Perform domain decomposition
 /// @param Active rung (or phase).
+/// @param bKeepDomains Re-sort the particles into the existing domains.
+/// @param iMaxRung Top rung of the big step (work weights of bWorkDD).
 
-void Main::domainDecomp(int iPhase)
+void Main::domainDecomp(int iPhase, bool bKeepDomains, int iMaxRung)
 {
     double startTime = CkWallTimer();
-    bool bDoDD; // determine new domains (true) or use existing
-                // domains (false)
-    if(iPhase == PHASE_FEEDBACK) {
-        CkPrintf("Domain decomposition for star formation/feedback... ");
-        bDoDD = true;
-    }
-    else {
-        CkPrintf("Domain decomposition ... ");
-        bDoDD = param.dFracNoDomainDecomp*nTotalParticles < nActiveGrav;
-    }
+    CkPrintf("Domain decomposition ... ");
+    // determine new domains (true) or use existing domains (false)
+    bool bDoDD = !bKeepDomains
+        && param.dFracNoDomainDecomp*nTotalParticles < nActiveGrav;
 
     if (bDoDD) {
         sorter.startSorting(dataManagerID, ddTolerance,
-                            CkCallbackResumeThread(), bDoDD);
+                            CkCallbackResumeThread(), bDoDD, iMaxRung);
     } else {
       CkReductionMsg *isTPEmpty;
       treeProxy.unshuffleParticlesWoDD(CkCallbackResumeThread((void*&)isTPEmpty));
 
-      // After shuffling of particles based on the previous boundaries, if any
-      // TreePiece ends up with no particles, then startSorting needs to be
-      // called as we cannot handle the case where there are empty TreePieces in
-      // the middle.
+      // After shuffling of particles based on the previous boundaries, a
+      // TreePiece whose domain received no particles cannot build its tree.
+      // Key domains drop such domains; ORB domains need a new
+      // decomposition.
       if (*((int*)isTPEmpty->getData())) {
-        sorter.startSorting(dataManagerID, ddTolerance,
-            CkCallbackResumeThread(), bDoDD);
+        if (domainDecomposition != ORB_dec
+            && domainDecomposition != ORB_space_dec)
+          dropEmptyDomains();
+        else
+          sorter.startSorting(dataManagerID, ddTolerance,
+                              CkCallbackResumeThread(), bDoDD, iMaxRung);
       }
       delete isTPEmpty;
     }
@@ -1973,6 +2588,40 @@ void Main::domainDecomp(int iPhase)
 
     if(verbosity && !bDoDD)
         CkPrintf("Skipped DD\n");
+}
+
+/// @brief Drop the domains that received no particles in a re-sort into
+/// the old domains (DataManager::dropEmptyDomains), and give the
+/// TreePieces their new places.  A new decomposition would do the same
+/// job at the cost of a full histogram and particle exchange.
+void Main::dropEmptyDomains()
+{
+    CkReductionMsg *msg;
+    dMProxy.collectEmptiedDomains(CkCallbackResumeThread((void*&)msg));
+    std::vector<int> places;
+    int nMaxBefore = 0;
+    int64_t nSumBefore = 0;
+    CkReduction::setElement *el = (CkReduction::setElement *)msg->getData();
+    while(el != NULL) {
+        const int *d = (const int *)el->data;
+        const int nInt = el->dataSize/sizeof(int);
+        for(int i = 0; i + 1 < nInt; i += 2) {
+            places.push_back(d[i]);
+            if(d[i + 1] > nMaxBefore)
+                nMaxBefore = d[i + 1];
+            nSumBefore += d[i + 1];
+        }
+        el = el->next();
+    }
+    delete msg;
+    CkAssert(!places.empty());
+    std::sort(places.begin(), places.end());
+    dMProxy.dropEmptyDomains(places.size(), places.data(),
+                             CkCallbackResumeThread());
+    treeProxy.updatePlace(CkCallbackResumeThread());
+    CkPrintf("dropped %d empty domains (particles before the re-sort: max %d, mean %.1f) ... ",
+             (int)places.size(), nMaxBefore,
+             nSumBefore/(double)places.size());
 }
 
 /// @brief Perform load balance.
@@ -2011,25 +2660,102 @@ Main::loadBalance(int iPhase)
     }
 }
 
+#ifdef PUSH_GRAVITY
+/// @brief Number of active particles below which gravity is pushed.
+/// Push gravity saves the re-key, domain decomposition and load balancing
+/// of a substep, while its own cost grows with the active particles and
+/// does not fall with more processes: every process walks its tree for
+/// every active particle.  So from 16 processes up the threshold is a fixed
+/// count of active particles (-pushact).  On fewer processes the saving is
+/// small and the threshold scales with them (-pushpp per process).
+/// -pushpp 0 turns push gravity off at any process count.
+double Main::pushThreshold() const
+{
+    if(param.dPushPerProcess <= 0)
+        return 0;
+    if(param.dPushActives > 0 && CkNumNodes() >= 16)
+        return param.dPushActives;
+    return param.dPushPerProcess*CkNumNodes();
+}
+#endif
+
 /// @brief Build Tree
 /// @param iPhase Active rung (or phase).
-void Main::buildTree(int iPhase)
+/// @param bReplicas Replicate the TreePieces (if -fntpr allows).
+/// @brief Whether a substep keeps the particle keys and order of the
+/// previous one: push gravity without a domain decomposition, no star
+/// formation or feedback (they add particles and give new keys), and at
+/// most nMaxStaleKeys such substeps in a row.  The tree is then built on
+/// the old keys: the same nodes and buckets, with boxes and moments from
+/// the current positions.  In a periodic box the drifts leave the particles
+/// that cross its edge beyond it until new keys (DriftArgs::bDeferWrap), so
+/// the last substep of a big step (rung 0) takes new keys, and outputs and
+/// checkpoints see the particles in the box; so does every substep with
+/// external forces, which act on the positions in the box.
+bool Main::staleKeysOK(int activeRung, int64_t nActive)
+{
+#ifdef PUSH_GRAVITY
+    if(nStaleKeys >= param.nMaxStaleKeys)
+        return false;
+    if(param.bPeriodic && (activeRung == 0 || param.bDoExternalForce))
+        return false;
+    if(!(pushThreshold() > nActive))
+        return false;
+    if(param.dFracNoDomainDecomp*nTotalParticles < nActive)
+        return false;
+    if((param.bStarForm || param.bFeedback)
+       && param.stfm->isStarFormRung(activeRung))
+        return false;
+    return true;
+#else
+    return false;
+#endif
+}
+
+/// @brief domainDecomp() of a substep that keeps the keys and order
+/// (staleKeysOK()): no particle moves; the pieces only save the load of
+/// the phase that ended, as before a re-sort.
+void Main::keepKeys(int iPhase)
+{
+    double startTime = CkWallTimer();
+    CkPrintf("Domain decomposition ... ");
+    treeProxy.keepKeysNoSort(CkCallbackResumeThread());
+    double tDD = CkWallTimer()-startTime;
+    timings[iPhase].tDD += tDD;
+    CkPrintf("total %g seconds.\n", tDD);
+    if(verbosity)
+        CkPrintf("Skipped DD, kept keys and order (%d)\n", nStaleKeys);
+}
+
+void Main::buildTree(int iPhase, bool bReplicas)
 {
     dMProxy.clearRegisteredPieces(CkCallbackResumeThread());
 #ifdef PUSH_GRAVITY
-    bool bDoPush = param.dFracPushParticles*nTotalParticles > nActiveGrav;
+    bool bDoPush = pushThreshold() > nActiveGrav;
     if(bDoPush) CkPrintf("[main] fracActive %f PUSH_GRAVITY\n", 1.0*nActiveGrav/nTotalParticles);
 #endif
     CkPrintf("Building trees ... ");
     double startTime = CkWallTimer();
 #ifdef PUSH_GRAVITY
-    treeProxy.buildTree(bucketSize, CkCallbackResumeThread(),!bDoPush);
+    // Always merge: SPH walks and push gravity use the merged node-level
+    // tree
+    treeProxy.buildTree(bucketSize, CkCallbackResumeThread(), true);
 #else
     treeProxy.buildTree(bucketSize, CkCallbackResumeThread());
 #endif
 
+    if (_nTPReplicas > 0) {
+        bool bReplicate = bReplicas
+            && nActiveGrav >= param.dFracNoTPReplication * nTotalParticles;
+        tpReplicaProxy.clearTable(bReplicate, CkCallbackResumeThread());
+        if (bReplicate) {
+            treeProxy.replicateTreePieces(CkCallbackResumeThread());
+        }
+    }
+
     double tTB =  CkWallTimer()-startTime;
     timings[iPhase].tTBuild += tTB;
+
     CkPrintf("took %g seconds.\n", tTB);
 
 }
@@ -2044,7 +2770,7 @@ void Main::startGravity(const CkCallback& cbGravity, int iActiveRung,
 {
     if(param.bDoGravity) {
 #ifdef PUSH_GRAVITY
-        bool bDoPush = param.dFracPushParticles*nTotalParticles > nActiveGrav;
+        bool bDoPush = pushThreshold() > nActiveGrav;
 #endif
         updateSoft();
         if(param.csm->bComove) {
@@ -2056,21 +2782,33 @@ void Main::startGravity(const CkCallback& cbGravity, int iActiveRung,
         turnProjectionsOn(iActiveRung);
 #endif
 
+        int bUseCpu = 1;
 #ifdef CUDA
-        if (nActiveGrav > param.nGpuMinParts) CkPrintf("Gravity will be calculated on the GPU\n");
+        // Below nGpuMinParts actives gravity runs on the CPU; above, on the
+        // path that has been faster on this rung
+        bool bGpuOK = nActiveGrav >= param.nGpuMinParts;
+#ifdef PUSH_GRAVITY
+        bGpuOK = bGpuOK && !bDoPush;
+#endif
+        iGravPathPending = -1;
+        if(bGpuOK) {
+            iGravPathPending = gravPath.choose(iActiveRung, nActiveGrav);
+            bUseCpu = (iGravPathPending == 0);
+            CkPrintf("Gravity will be calculated on the %s (rung %d mean time CPU %g GPU %g s%s)\n",
+                     bUseCpu ? "CPU" : "GPU", iActiveRung,
+                     gravPath.tMean[iActiveRung][0],
+                     gravPath.tMean[iActiveRung][1],
+                     gravPath.bTry ? ", trying it" : "");
+        }
 #endif
         CkPrintf("Calculating gravity (tree bucket, theta = %f) ... ", theta);
         *startTime = CkWallTimer();
         if(param.bConcurrentSph) {
 #ifdef PUSH_GRAVITY
             if(bDoPush){
-                treeProxy.startPushGravity(iActiveRung, theta);
+                treeProxy.startPushGravity(iActiveRung, theta, cbGravity);
             }
             else{
-#endif
-		int bUseCpu = 1;
-#ifdef CUDA
-                bUseCpu = nActiveGrav < param.nGpuMinParts;
 #endif
                 treeProxy.startGravity(iActiveRung, bUseCpu, theta, cbGravity);
 
@@ -2081,16 +2819,11 @@ void Main::startGravity(const CkCallback& cbGravity, int iActiveRung,
         else {
 #ifdef PUSH_GRAVITY
             if(bDoPush){
-              treeProxy.startPushGravity(iActiveRung, theta);
-              CkWaitQD();
+              treeProxy.startPushGravity(iActiveRung, theta, CkCallbackResumeThread());
             }
             else{
 #endif
 
-		int bUseCpu = 1;
-#ifdef CUDA
-                bUseCpu = nActiveGrav < param.nGpuMinParts;
-#endif
                 treeProxy.startGravity(iActiveRung, bUseCpu, theta, CkCallbackResumeThread());
 
 #ifdef PUSH_GRAVITY
@@ -2129,29 +2862,90 @@ void Main::externalForce(int iActiveRung)
     delete msgFrameAcc;
 }
 
+/// @brief Generation of the cooling time (z, dTimeCool): a new one only
+/// when the time differs from the last one given to the processes, so that
+/// they set their cooling tables only when the time changes
+/// (DataManager::coolingSetTimeGen).
+int Main::coolingTimeGen(double z, double dTimeCool)
+{
+    if(iCoolTimeGen == 0 || z != dCoolTimeZ || dTimeCool != dCoolTimeT) {
+        iCoolTimeGen++;
+        dCoolTimeZ = z;
+        dCoolTimeT = dTimeCool;
+    }
+    return iCoolTimeGen;
+}
+
+/// @brief Set the cooling time of every process now.
+void Main::coolingSetTime(double z, double dTimeCool)
+{
+    dMProxy.CoolingSetTime(coolingTimeGen(z, dTimeCool), z, dTimeCool,
+                           CkCallbackResumeThread());
+}
+
+/// @brief The cooling time at dTime, for an entry whose pieces set it
+/// (iGen 0 without cooling)
+CoolTimeArgs Main::coolTimeArgs()
+{
+    CoolTimeArgs c;
+    c.z = 1.0/csmTime2Exp(param.csm,dTime) - 1.0;
+    c.dTime = dTime;
+    c.iGen = param.bGasCooling ? coolingTimeGen(c.z, dTime) : 0;
+    return c;
+}
+
+/// @brief Arguments of an update of uDot on rung iActiveRung (and the rungs
+/// above it with bAll), as Main::updateuDot()
+void Main::uDotArgs(int iActiveRung, const double duKick[],
+                    const double dStartTime[], int bUpdateState, int bAll,
+                    UDotArgs &u)
+{
+    double a = csmTime2Exp(param.csm,dTime);
+    u.activeRung = iActiveRung;
+    u.bCool = param.bGasCooling;
+    u.bUpdateState = bUpdateState;
+    u.bAll = bAll;
+    u.bCkLoop = param.bCoolCkLoop;
+    memcpy(u.duDelta, duKick, sizeof(u.duDelta));
+    memcpy(u.dStartTime, dStartTime, sizeof(u.dStartTime));
+    u.gammam1 = param.dConstGamma-1;
+    u.dResolveJeans = param.dResolveJeans/a;
+}
+
 /// @brief Update time derivative of thermal energy
 /// @param iActiveRung Rung (and higher) which to update
 /// @param duKick Array of timesteps per rung
 /// @param dStartTime Array of beginning times (simulation units) per rung
 /// @param bUpdateState Whether to update the ionization fractions
 /// @param bAll Whether to update all rungs below iActiveRung
+/// @param iListRung >= 0: the pieces list their gas on rungs >= iListRung
+/// for the following uDot updates of a fused substep
+/// @param dBallMaxFac > 0: the pieces first set fBallMax of their gas to
+/// dBallMaxFac*fBall (TreePiece::ballMax())
 void Main::updateuDot(int iActiveRung, const double duKick[],
-                      const double dStartTime[], int bUpdateState, int bAll)
+                      const double dStartTime[], int bUpdateState, int bAll,
+                      int iListRung, double dBallMaxFac)
 {
     double startTime = CkWallTimer();
+#ifdef SELECTIVE_TRACING
+    turnProjectionsOn(iActiveRung);
+#endif
     if(verbosity)
         CkPrintf("uDot update: Rung %d ... ", iActiveRung);
-    double z = 1.0/csmTime2Exp(param.csm,dTime) - 1.0;
     double a = csmTime2Exp(param.csm,dTime);
-    if(param.bGasCooling)
-        dMProxy.CoolingSetTime(z, dTime, CkCallbackResumeThread());
-    treeProxy.updateuDot(iActiveRung, duKick, dStartTime,
-                         param.bGasCooling, bUpdateState, bAll,
+    // The pieces set the cooling time of their process
+    const CoolTimeArgs ct = coolTimeArgs();
+    treeProxy.updateuDot(iActiveRung, duKick, dStartTime, ct.iGen, ct.z,
+                         ct.dTime, param.bGasCooling, bUpdateState, bAll,
                          (param.dConstGamma-1),
                          param.dResolveJeans/a,
+                         param.bCoolCkLoop, iListRung, dBallMaxFac,
                          CkCallbackResumeThread());
     double tuDot = CkWallTimer() - startTime;
     timings[iActiveRung].tuDot += tuDot;
+#ifdef SELECTIVE_TRACING
+    turnProjectionsOff();
+#endif
     if(verbosity)
         CkPrintf("took %g seconds.\n", tuDot);
 }
@@ -2168,8 +2962,11 @@ void Main::updateuDot(int iActiveRung, const double duKick[],
 /// on their rung (open) or moved from the 1/2 step to the end of the
 /// step (close).
 ///
-void Main::kick(bool bClosing, int iActiveRung, int nextMaxRung,
-                const CkCallback &cbGravity, double gravStartTime)
+/// @brief Kick factors and energy time steps (k) and start times of the
+/// uDot update (dStartTime) of the rungs iActiveRung to nextMaxRung, and
+/// the other kick arguments.
+void Main::kickArgs(bool bClosing, int iActiveRung, int nextMaxRung,
+                    KickArgs &k, double dStartTime[])
 {
     if(verbosity) {
         if(bClosing)
@@ -2177,41 +2974,58 @@ void Main::kick(bool bClosing, int iActiveRung, int nextMaxRung,
         else
             CkPrintf("Kick Open:\n");
     }
-    double dKickFac[MAXRUNG+1];
-    double duKick[MAXRUNG+1];
-    double dStartTime[MAXRUNG+1];
     for (int iRung=0; iRung<=MAXRUNG; iRung++) {
-        duKick[iRung]=dKickFac[iRung]=0;
+        k.duKick[iRung]=k.dKickFac[iRung]=0;
     }
     for(int iRung = iActiveRung; iRung <= nextMaxRung; iRung++) {
         double dTimeSub = RungToDt(param.dDelta, iRung);
         if(verbosity) {
             CkPrintf(" Rung %d: %g\n", iRung, 0.5*dTimeSub);
         }
-        duKick[iRung] = 0.5*dTimeSub;
+        k.duKick[iRung] = 0.5*dTimeSub;
         if(bClosing) {
             dStartTime[iRung] = dTime - 0.5*dTimeSub;
-            dKickFac[iRung] = csmComoveKickFac(param.csm, dTime - 0.5*dTimeSub,
-                                               0.5*dTimeSub);
+            k.dKickFac[iRung] = csmComoveKickFac(param.csm,
+                                                 dTime - 0.5*dTimeSub,
+                                                 0.5*dTimeSub);
         } else {
             dStartTime[iRung] = dTime;
-            dKickFac[iRung] = csmComoveKickFac(param.csm, dTime, 0.5*dTimeSub);
+            k.dKickFac[iRung] = csmComoveKickFac(param.csm, dTime,
+                                                 0.5*dTimeSub);
         }
     }
+    double a = csmTime2Exp(param.csm,dTime);
+    k.iKickRung = iActiveRung;
+    k.bClosing = bClosing;
+    k.bNeedVPred = param.bDoGas;
+    k.bGasIsothermal = param.bGasIsothermal;
+    k.dMaxEnergy = param.dMaxEnergy;
+    k.gammam1 = param.dConstGamma-1;
+    k.dThermalCondSatCoeff = param.dThermalCondSatCoeff/a;
+    k.dMultiPhaseMaxTime = param.feedback->dMultiPhaseMaxTime;
+    k.dMultiPhaseMinTemp = param.feedback->dMultiPhaseMinTemp;
+    k.dEvapCoeff = param.dEvapCoeffCode*a;
+    k.nSmooth = param.nSmooth;
+}
+
+void Main::kick(bool bClosing, int iActiveRung, int nextMaxRung,
+                const CkCallback &cbGravity, double gravStartTime)
+{
+    KickArgs k;
+    double dStartTime[MAXRUNG+1];
+    kickArgs(bClosing, iActiveRung, nextMaxRung, k, dStartTime);
     if(param.bDoGas) {
-        updateuDot(iActiveRung, duKick, dStartTime, 1, 1);
+        updateuDot(iActiveRung, k.duKick, dStartTime, 1, 1);
     }
     if(bClosing) // For a closing kick, gravity may not have finished
         waitForGravity(cbGravity, gravStartTime, iActiveRung);
 
-    double a = csmTime2Exp(param.csm,dTime);
     double startTime = CkWallTimer();
-    treeProxy.kick(iActiveRung, dKickFac, bClosing, param.bDoGas,
-                   param.bGasIsothermal, param.dMaxEnergy, duKick,
-                   (param.dConstGamma-1), param.dThermalCondSatCoeff/a,
-                   param.feedback->dMultiPhaseMaxTime,
-                   param.feedback->dMultiPhaseMinTemp,
-                   param.dEvapCoeffCode*a, CkCallbackResumeThread());
+    treeProxy.kick(k.iKickRung, k.dKickFac, k.bClosing, k.bNeedVPred,
+                   k.bGasIsothermal, k.dMaxEnergy, k.duKick, k.gammam1,
+                   k.dThermalCondSatCoeff, k.dMultiPhaseMaxTime,
+                   k.dMultiPhaseMinTemp, k.dEvapCoeff, k.nSmooth,
+                   CkCallbackResumeThread());
     double tKick = CkWallTimer() - startTime;
     timings[iActiveRung].tKick += tKick;
     if(verbosity)
@@ -2219,11 +3033,234 @@ void Main::kick(bool bClosing, int iActiveRung, int nextMaxRung,
     if(bClosing) {
         // 1/2 step uDot update to end of step
         if(iActiveRung > 0 && param.bDoGas) {
-            duKick[iActiveRung-1] = 0.5*RungToDt(param.dDelta, iActiveRung-1);
+            k.duKick[iActiveRung-1] = 0.5*RungToDt(param.dDelta, iActiveRung-1);
             dStartTime[iActiveRung-1] = dTime;
-            updateuDot(iActiveRung-1, duKick, dStartTime, 0, 0);
+            updateuDot(iActiveRung-1, k.duKick, dStartTime, 0, 0);
         }
     }
+}
+
+/// @brief Arguments of a drift by dTimeSub from dTime
+void Main::driftArgs(double dTimeSub, DriftArgs &d)
+{
+    d.dDelta = csmComoveDriftFac(param.csm, dTime, dTimeSub);
+    d.dvDelta = csmComoveKickFac(param.csm, dTime, dTimeSub);
+    d.duDelta = dTimeSub;
+    d.dMaxEnergy = param.dMaxEnergy;
+    d.bNeedVPred = param.bDoGas;
+    d.bGasIsothermal = param.bGasIsothermal;
+    // Are the GrowMass particles locked in place?
+    d.nGrowMass = param.bDynGrowMass ? 0 : param.nGrowMass;
+    d.nSmoothCorr = 0;
+    d.dBallMaxFac = 0.0;
+    d.bPressure = 0;
+    d.press = GasPressureArgs();
+    d.bDeferWrap = 0;
+}
+
+/// @brief Whether the particle updates between the force calculations of
+/// the substeps run in fused broadcasts (closeSubstepFused(),
+/// openSubstepFused()): not when Main has other work between them (frames,
+/// growing masses, sinks, AGORA feedback, memory
+/// statistics), nor with collisions.
+bool Main::fusedSubsteps()
+{
+#if defined(COLLISION) || COSMO_STATS > 0
+    return false;
+#else
+    return param.bFuseSubsteps && !param.bStaticTest && !bDumpFrame
+        && param.dDumpFrameTime <= 0 && param.dDumpFrameStep <= 0
+        && param.nGrowMass == 0 && verbosity <= 1
+        && !param.sinks.bDoSinks && !param.sinks.bSinkForm
+        && !param.feedback->bAGORAFeedback;
+#endif
+}
+
+/// @brief The opening kick and the drift of a substep in two broadcasts
+/// (one without gas) of TreePiece::openSubstep(): truncation of the top
+/// rung (iTruncRung >= 0), opening uDot, kick and drift to the half step
+/// of the gas on the top rung; then uDot of that gas at the half step,
+/// count of the particles active in the next force calculation (nActive)
+/// and drift to the end, of the other particles by both halves in one
+/// sweep.  The values are those of the two drifts of the drift loop of
+/// advanceBigStep(); dTime and currentStep advance as there.
+void Main::openSubstepFused(int activeRung, int nextMaxRung, int iTruncRung,
+                            int &currentStep, int64_t nActive[2],
+                            CkReductionMsg *&msgBox)
+{
+    // No frames (fusedSubsteps()): with gas two drifts on the rung above
+    // the top rung, else one on the top rung
+    int driftRung = nextMaxRung;
+    int driftSteps = 1;
+    if(param.bDoGas) {
+        driftRung++;
+        driftSteps = 2;
+    }
+    const double dTimeSub = RungToDt(param.dDelta, driftRung);
+    // The rung of the next force calculation, as in advanceBigStep()
+    int nextActiveRung = 0;
+    int tmpRung = currentStep + driftSteps*RungToSubsteps(driftRung);
+    while (tmpRung &= ~MAXSUBSTEPS) {
+        nextActiveRung++;
+        tmpRung <<= 1;
+    }
+
+    double startTime = CkWallTimer();
+    KickArgs k;
+    double dStartTime[MAXRUNG+1];
+    kickArgs(false, activeRung, nextMaxRung, k, dStartTime);
+    UDotArgs u = {};
+    u.activeRung = -1;
+    CoolTimeArgs ct = {0, 0.0, 0.0};
+    if(param.bDoGas) {
+        ct = coolTimeArgs();
+        uDotArgs(activeRung, k.duKick, dStartTime, 1, 1, u);
+    }
+    DriftArgs d;
+    driftArgs(dTimeSub, d);
+    CkCallback cbCount(CkCallback::resumeThread);
+    const int bLast = (driftSteps == 1);
+    // With nMaxStaleKeys the last drift reduces its bounding box to Main
+    // (msgBox), which assigns the keys or keeps the old ones once the
+    // active count is known (advanceBigStep()).  When the last substep on
+    // nextActiveRung says the keys will likely be kept, the drift itself
+    // waits for the tree build (3).
+    int bTree = 1;
+    if(param.nMaxStaleKeys > 0) {
+        const int64_t nGuess = nActiveGravLast[nextActiveRung];
+        bTree = (nGuess >= 0 && staleKeysOK(nextActiveRung, nGuess)) ? 3 : 2;
+    }
+    // Main may keep the keys: the drifts leave the wrap to the new keys
+    d.bDeferWrap = (bTree >= 2);
+    msgBox = NULL;
+    if(bLast && bTree >= 2)
+        treeProxy.openSubstep(iTruncRung, ct, u, 1, k, d, 0, nextMaxRung, d,
+                              bTree, nextActiveRung,
+                              CkCallbackResumeThread((void*&)msgBox), cbCount);
+    else
+        treeProxy.openSubstep(iTruncRung, ct, u, 1, k, d, bLast ? 0 : 1,
+                              nextMaxRung, d, bLast ? bTree : 0,
+                              bLast ? nextActiveRung : -1,
+                              CkCallbackResumeThread(), cbCount);
+    dTime += dTimeSub;
+    currentStep += RungToSubsteps(driftRung);
+    if(param.bDoGas)
+        timings[activeRung].tuDot += CkWallTimer() - startTime;
+    else
+        timings[activeRung].tDrift += CkWallTimer() - startTime;
+
+    if(driftSteps == 2) {
+        startTime = CkWallTimer();
+        double duKick[MAXRUNG+1] = {};
+        double dStartHalf[MAXRUNG+1] = {};
+        duKick[nextMaxRung] = 0.5*RungToDt(param.dDelta, nextMaxRung);
+        dStartHalf[nextMaxRung] = dTime; // only updating this rung
+        ct = coolTimeArgs();
+        uDotArgs(nextMaxRung, duKick, dStartHalf, 0, 0, u);
+        DriftArgs d2;
+        driftArgs(dTimeSub, d2);
+        d2.bDeferWrap = d.bDeferWrap;
+#ifdef CORR_NO_DENSITY_PASS
+        // This sweep moves all gas: it also ends the last SPH step for
+        // the gas outside its centres, and does the all-gas part of
+        // corrStartSph() for the SPH step of this substep.  Not the
+        // latter before star formation and feedback, which read fBall as
+        // the last SPH step left it.
+        d2.dBallMaxFac = 1.0 + param.ddHonHLimit;
+        bCorrBallMaxPending = false;
+        if(!((param.bStarForm || param.bFeedback)
+             && param.stfm->isStarFormRung(nextActiveRung))) {
+            d2.nSmoothCorr = param.nSmooth;
+            bCorrStartDrifted = true;
+#ifndef COOLING_GRACKLE
+            // and the gas pressure of that SPH step, at the time the
+            // drift ends (the sweep may run on several PEs at once, which
+            // Grackle's calls may not)
+            d2.bPressure = 1;
+            gasPressureArgs(dTime + dTimeSub, d2.press);
+            bGasPressureDrifted = true;
+#endif
+        }
+#endif
+        if(bTree >= 2)
+            treeProxy.openSubstep(-1, ct, u, 0, k, d, 2, nextMaxRung, d2,
+                                  bTree, nextActiveRung,
+                                  CkCallbackResumeThread((void*&)msgBox),
+                                  cbCount);
+        else
+            treeProxy.openSubstep(-1, ct, u, 0, k, d, 2, nextMaxRung, d2, 1,
+                                  nextActiveRung, CkCallbackResumeThread(),
+                                  cbCount);
+        dTime += dTimeSub;
+        currentStep += RungToSubsteps(driftRung);
+        timings[activeRung].tDrift += CkWallTimer() - startTime;
+    }
+    CkReductionMsg *msg = (CkReductionMsg *)cbCount.thread_delay();
+    memcpy(nActive, msg->getData(), 2*sizeof(int64_t));
+    delete msg;
+}
+
+/// @brief The closing kick of a substep that is not the last of the big
+/// step, and the adjust of the next substep, in one broadcast of
+/// TreePiece::closeSubstep() after the closing uDot and the wait for
+/// gravity.  bBallMax: the closing uDot also does the ballMax() that
+/// doSph() left out (2: only for the gas whose fBall changed).  Returns the maximum rung of the next substep (as
+/// adjust()), and in iTruncRung the rung that its opening truncates the
+/// top rung to (-1: none).
+int Main::closeSubstepFused(int activeRung, int nextMaxRung,
+                            const CkCallback &cbGravity, double gravStartTime,
+                            int bBallMax, int &iTruncRung)
+{
+    CkAssert(activeRung > 0);
+    KickArgs k;
+    double dStartTime[MAXRUNG+1];
+    kickArgs(true, activeRung, nextMaxRung, k, dStartTime);
+    // The pieces list their gas on rungs >= activeRung - 1: it holds all
+    // the gas of the following uDot updates (TreePiece::closeSubstep())
+    if(param.bDoGas)
+        updateuDot(activeRung, k.duKick, dStartTime, 1, 1, activeRung - 1,
+                   bBallMax == 2 ? -(1.0+param.ddHonHLimit)
+                   : bBallMax ? 1.0+param.ddHonHLimit : 0.0);
+    waitForGravity(cbGravity, gravStartTime, activeRung);
+
+    double startTime = CkWallTimer();
+    UDotArgs u = {};
+    u.activeRung = -1;
+    CoolTimeArgs ct = {0, 0.0, 0.0};
+    if(param.bDoGas) {
+        // 1/2 step uDot update to end of step
+        double duKick[MAXRUNG+1];
+        memcpy(duKick, k.duKick, sizeof(duKick));
+        duKick[activeRung-1] = 0.5*RungToDt(param.dDelta, activeRung-1);
+        dStartTime[activeRung-1] = dTime;
+        ct = coolTimeArgs();
+        uDotArgs(activeRung-1, duKick, dStartTime, 0, 0, u);
+    }
+    // Emergency adjust as emergencyAdjust()
+    int iEmergRung = 0;
+    double dEmergThresh = 0.0;
+    if(param.bDtAdjust) {
+        iEmergRung = activeRung;
+        dEmergThresh = 0.5*RungToDt(param.dDelta, activeRung);
+    }
+    AdjustArgs aa;
+    adjustArgs(activeRung, aa);
+    CkCallback cbEmerg(CkCallback::resumeThread);
+    CkReductionMsg *msg;
+    treeProxy.closeSubstep(k, u, ct, iEmergRung, param.dDelta, dEmergThresh,
+                           aa, CkCallbackResumeThread((void*&)msg), cbEmerg);
+    if(iEmergRung > 0) {
+        CkReductionMsg *msgUn = (CkReductionMsg *)cbEmerg.thread_delay();
+        int nUnKicked = *(int *)msgUn->getData();
+        if(nUnKicked)
+            CkPrintf("WARNING, %d particles needed emergency rung changes\n",
+                     nUnKicked);
+        delete msgUn;
+    }
+    int iCurrMaxRung = adjustResult(activeRung, msg, iTruncRung);
+    delete msg;
+    timings[activeRung].tKick += CkWallTimer() - startTime;
+    return iCurrMaxRung;
 }
 
 ///
@@ -2239,15 +3276,38 @@ void Main::advanceBigStep(int iStep) {
   int currentStep = 0; // the current timestep within the big step
   int activeRung = 0;  // the minimum rung that is active
   int nextMaxRung = 0; // the rung that determines the smallest time for advancing
+  // The particle updates between the force calculations in few broadcasts
+  const bool bFuse = fusedSubsteps();
+  // The closing kick of the previous substep also adjusted the rungs
+  // (closeSubstepFused()): the maximum rung found, and the rung the top
+  // rung is truncated to (-1: none)
+  bool bAdjusted = false;
+  int nextMaxRungAdjusted = 0;
+  int iTruncRung = -1;
+  int64_t nActiveFused[2] = {0, 0};
+  CkReductionMsg *msgDriftBox = NULL;  // bounding box of a deferred-key drift
 
+#ifdef OUTURBDRIVER
+  // Refresh the stored driving sample.
+  outurbBeginStep(1);
+#endif
   while (currentStep < MAXSUBSTEPS) {
 
     if(!param.bStaticTest) {
       CkAssert(param.dDelta != 0.0);
       timings[activeRung].count++;
-      emergencyAdjust(activeRung);
-      // Find new rung for active particles
-      nextMaxRung = adjust(activeRung);
+      if(bAdjusted)
+          nextMaxRung = nextMaxRungAdjusted;
+      else {
+          emergencyAdjust(activeRung);
+          // Find new rung for active particles
+          nextMaxRung = adjust(activeRung);
+      }
+#ifdef DTADJUST
+      if(currentStep == 0 && iStep == param.iStartStep && param.bDtLimitInit
+         && param.bDtAdjust && param.bDoGas)
+          limitInitialRungs(nextMaxRung);
+#endif
       if((param.bStarForm || param.bFeedback)
          && param.stfm->iStarFormRung > nextMaxRung)
           nextMaxRung = param.stfm->iStarFormRung; // Force stepping at star
@@ -2258,8 +3318,17 @@ void Main::advanceBigStep(int iStep) {
 
       CkAssert(nextMaxRung <= MAXRUNG); // timesteps WAY too short
  
-      if(verbosity)
+      // Once per big step: a global round, which would hold up every
+      // substep.
+      if(verbosity > 1 || (verbosity && currentStep == 0))
 	  memoryStats();
+      if(bFuse) {
+          openSubstepFused(activeRung, nextMaxRung, iTruncRung, currentStep,
+                           nActiveFused, msgDriftBox);
+          bAdjusted = false;
+          iTruncRung = -1;
+      }
+      else {
       // Opening Kick
       CkCallback cbNull(CkCallback::invalid); // Nothing to wait for
                                               // in opening Kick
@@ -2347,6 +3416,7 @@ void Main::advanceBigStep(int iStep) {
                   updateuDot(nextMaxRung, duKick, dStartTime, 0, 0);
               }
           }
+      }
     }
 
     // determine largest timestep that needs a kick
@@ -2356,18 +3426,79 @@ void Main::advanceBigStep(int iStep) {
       activeRung++;
       tmpRung <<= 1;
     }
+    ckout << "\nStep: " << (iStep + ((double) currentStep)/MAXSUBSTEPS)
+          << " Time: " << dTime
+          << " Rungs " << activeRung << " to "
+          << nextMaxRung << ". ";
+
+    if(bFuse) {  // counted by openSubstepFused()
+        nActiveGrav = nActiveFused[0];
+        nActiveSPH = nActiveFused[1];
+        ckout << "Gravity Active: " << nActiveGrav
+              << ", Gas Active: " << nActiveSPH << endl ;
+    }
+    else
+        countActive(activeRung);
+
+    // The drift left the keys to Main: new keys from its bounding box, or
+    // the old keys and order kept for this substep (staleKeysOK()).  The
+    // Oct-tree pieces left the drift itself to the tree build (an empty
+    // message): it runs now if the keys are new.
+    bool bStaleKeys = false;
+    nActiveGravLast[activeRung] = nActiveGrav;
+    if(msgDriftBox != NULL) {
+        double startTime = CkWallTimer();
+        bStaleKeys = staleKeysOK(activeRung, nActiveGrav);
+        if(bStaleKeys)
+            nStaleKeys++;
+        else {
+            if(msgDriftBox->getSize() == 0) {
+                delete msgDriftBox;
+                treeProxy.driftDeferred(
+                    CkCallbackResumeThread((void *&)msgDriftBox));
+            }
+            treeProxy.assignKeysBox(
+                *(OrientedBox<float> *)msgDriftBox->getData(),
+                CkCallbackResumeThread());
+            nStaleKeys = 0;
+        }
+        delete msgDriftBox;
+        msgDriftBox = NULL;
+        timings[activeRung].tDrift += CkWallTimer() - startTime;
+    }
+    
+    if(verbosity > 1)
+	memoryStats();
+
+    CkPrintf("Elapsed time: %g\n", CkWallTimer() - dSimStartTime);
+    /***** Resorting of particles and Domain Decomposition *****/
+    // One decomposition per step: star formation and feedback run on the
+    // domains of the forces.
+    if(bStaleKeys)
+        keepKeys(activeRung);
+    else
+        domainDecomp(activeRung, false, nextMaxRung);
+
     /*
      * Form stars at user defined intervals
      */
     if((param.bStarForm || param.bFeedback)
        && param.stfm->isStarFormRung(activeRung)) {
         timings[PHASE_FEEDBACK].count++;
-        domainDecomp(PHASE_FEEDBACK);
         loadBalance(PHASE_FEEDBACK);
+#ifdef CORR_NO_DENSITY_PASS
+        // Masses and fBall of gas change after the drift
+        bCorrStartDrifted = false;
+        bGasPressureDrifted = false;
+#endif
         if(param.bStarForm)
             FormStars(dTime, param.stfm->dDeltaStarForm);
         if(param.bFeedback) 
             StellarFeedback(dTime, param.stfm->dDeltaStarForm);
+        // addDelParticles() gave all particles new keys (a new bounding
+        // box) and split gas particles moved: re-sort into the domains.
+        domainDecomp(PHASE_FEEDBACK, true);
+        countActive(activeRung, false);
         }
     if(param.sinks.bDoSinks) {
 	CkReductionMsg *msgCnt;
@@ -2378,20 +3509,6 @@ void Main::advanceBigStep(int iStep) {
 	if(nSink != 0)
 	    CkPrintf("Sink number of Sinks: nSink = %ld\n", nSink);
 	}
-
-    ckout << "\nStep: " << (iStep + ((double) currentStep)/MAXSUBSTEPS)
-          << " Time: " << dTime
-          << " Rungs " << activeRung << " to "
-          << nextMaxRung << ". ";
-
-    countActive(activeRung);
-    
-    if(verbosity > 1)
-	memoryStats();
-
-    CkPrintf("Elapsed time: %g\n", CkWallTimer() - dSimStartTime);
-    /***** Resorting of particles and Domain Decomposition *****/
-    domainDecomp(activeRung);
 
     if(verbosity > 1)
 	memoryStats();
@@ -2404,7 +3521,15 @@ void Main::advanceBigStep(int iStep) {
 
     CkPrintf("Elapsed time: %g\n", CkWallTimer() - dSimStartTime);
     /******** Tree Build *******/
+#ifdef FDM
+    // bFDMSoftH rebuilds the tree after the FDM density pass, and only
+    // that tree serves gravity: replicate only the rebuilt one.
+    const int bFDMSoftH = param.bFDM && param.bFDMSoftH;
+    buildTree(activeRung, !bFDMSoftH);
+#else
     buildTree(activeRung);
+#endif
+
 
     CkCallback cbGravity(CkCallback::resumeThread);
 
@@ -2416,6 +3541,11 @@ void Main::advanceBigStep(int iStep) {
     if(verbosity > 1)
 	memoryStats();
     CkPrintf("Elapsed time: %g\n", CkWallTimer() - dSimStartTime);
+#ifdef FDM
+    // bFDMSoftH: the FDM density first, so gravity sees eps = h.
+    if(bFDMSoftH)
+        fdmDensitySoftH(activeRung);
+#endif
     double gravStartTime;
     startGravity(cbGravity, activeRung, &gravStartTime);
     if(param.bDoExternalForce)
@@ -2423,13 +3553,45 @@ void Main::advanceBigStep(int iStep) {
 
     if(verbosity > 1)
 	memoryStats();
+    // A fused closing kick sets fBallMax in its uDot broadcast, unless
+    // the FDM passes come between
+    int bBallMaxInUDot = bFuse && currentStep < MAXSUBSTEPS
+        && !param.bStaticTest;
+#ifdef FDM
+    if(param.bFDM)
+        bBallMaxInUDot = 0;
+#endif
     if(param.bDoGas) {
-        doSph(activeRung);
+        doSph(activeRung, 1, !bBallMaxInUDot);
+#ifdef OUTURBDRIVER
+        outurbAccel(activeRung);
+#endif
         if(verbosity && !param.bConcurrentSph)
             memoryStatsCache();
         }
     
+#ifdef FDM
+    // Smooth passes like SPH, so they overlap gravity with bConcurrentSph.
+    if(param.bFDM)
+        doFDM(activeRung, bFDMSoftH);
+#endif
     if(!param.bStaticTest) {
+        if(bFuse && currentStep < MAXSUBSTEPS) {
+            // Closing kick, and the adjust of the next substep
+            // Star formation (before the tree build) may have set fBall
+            // of other gas
+            const bool bSFRung = (param.bStarForm || param.bFeedback)
+                && param.stfm->isStarFormRung(activeRung);
+            nextMaxRungAdjusted = closeSubstepFused(activeRung, nextMaxRung,
+                                                    cbGravity, gravStartTime,
+                                                    bBallMaxInUDot
+                                                    && bDensityActivesOnly
+                                                    && !bSFRung
+                                                    ? 2 : bBallMaxInUDot,
+                                                    iTruncRung);
+            bAdjusted = true;
+        }
+        else {
         // Closing Kick
         kick(true, activeRung, nextMaxRung, cbGravity, gravStartTime);
         //SIDM needs to check that it is on on active rung?
@@ -2437,6 +3599,7 @@ void Main::advanceBigStep(int iStep) {
             doSIDM(dTime,RungToDt(param.dDelta, activeRung), activeRung);
 	}
         doSinks(dTime, RungToDt(param.dDelta, activeRung), activeRung);
+        }
     }
     else
         waitForGravity(cbGravity, gravStartTime, activeRung);
@@ -2481,11 +3644,14 @@ void Main::advanceBigStep(int iStep) {
 
     double startTime = CkWallTimer();
     CkPrintf("Elapsed time: %g\n", startTime - dSimStartTime);
+    if(!bAdjusted) {  // else closeSubstepFused() finished the cache
     treeProxy.finishNodeCache(CkCallbackResumeThread());
     double tCache = CkWallTimer() - startTime;
     timings[activeRung].tCache += tCache;
     if(verbosity)
         CkPrintf("Finish NodeCache took %g seconds.\n", tCache);
+    }
+    flushMainOutput(false);
 
 #ifdef CHECK_TIME_WITHIN_BIGSTEP
     if(param.iWallRunTime > 0 && ((CkWallTimer()-wallTimeStart) > param.iWallRunTime*60.)){
@@ -2496,6 +3662,23 @@ void Main::advanceBigStep(int iStep) {
   }
 }
     
+/// Particle types of the "total densities" pass behind the .den output. With
+/// FDM the dark density is already the FDM density (fdmDensity, also written
+/// as .fdmrho) and the dark fBall is where the next FDM h pass starts, so the
+/// dark particles keep both: .den gets their FDM density, and the gas and star
+/// .den leave out the dark mass.
+#ifdef FDM
+static int iTypeTotalDensity(const Parameters &p)
+{
+    return p.bFDM ? (TYPE_GAS|TYPE_STAR) : (TYPE_GAS|TYPE_DARK|TYPE_STAR);
+}
+#else
+static int iTypeTotalDensity(const Parameters &)
+{
+    return TYPE_GAS|TYPE_DARK|TYPE_STAR;
+}
+#endif
+
 ///
 /// @brief Load particles into pieces
 ///
@@ -2560,6 +3743,10 @@ void Main::setupICs() {
 
           treeProxy.loadTipsy(basefilename, dTuFac, bInDPos, bInDVel,
               CkCallbackResumeThread());
+#ifdef MHD
+	  nTotalParticles = treeProxy[0].ckLocal()->nTotalParticles;
+	  initBField();
+#endif
           }
   }
   catch (std::ios_base::failure e) {
@@ -2576,6 +3763,9 @@ void Main::setupICs() {
   nTotalSPH = treeProxy[0].ckLocal()->nTotalSPH;
   nTotalDark = treeProxy[0].ckLocal()->nTotalDark;
   nTotalStar = treeProxy[0].ckLocal()->nTotalStar;
+  // Pieces that did not load particles did not read the header.
+  treeProxy.setNParts(nTotalSPH, nTotalDark, nTotalStar,
+                      CkCallbackResumeThread());
   nMaxOrderGas = nTotalSPH - 1;
   nMaxOrderDark = nTotalSPH + nTotalDark - 1;
   nMaxOrder = nTotalParticles - 1;
@@ -2668,8 +3858,47 @@ void Main::setupICs() {
       // read in extra information.
       if(param.iStartStep) restartNSIDM();
   }
+#ifdef FDM
+  if (param.bFDM) {
+      if (!(prmSpecified(prm, "dMsolUnit") && prmSpecified(prm, "dKpcUnit")))
+          CkAbort("bFDM needs dMsolUnit and dKpcUnit for hbar/m\n");
+      if (param.iFDMHMode < 0 || param.iFDMHMode > 2)
+          CkAbort("bFDM: iFDMHMode must be 0 to 2\n");
+#ifdef COLLISION
+      if (param.collision.bCollStep)
+          CkAbort("bFDM is not built into the collision stepper (bCollStep)\n");
+#endif
+      if (param.bFDMSoftH && param.iFDMHMode == 0)
+          CkAbort("bFDMSoftH needs iFDMHMode 1 or 2 (h from rho h^3, not KNN)\n");
+      if (param.nSmoothFDM < 0)
+          CkAbort("nSmoothFDM must be >= 0 (0 = nSmooth)\n");
+      if (param.dFDMDissAlpha < 0.0 || param.dFDMDissCap < 0.0)
+          CkAbort("dFDMDissAlpha and dFDMDissCap must be >= 0\n");
+      if (param.nSmoothFDM == 0)
+          param.nSmoothFDM = param.nSmooth;
+      // hbar/m = hbar c^2/(m c^2), cgs, then code units L^2/T
+      const double dHbarCGS = 1.054571817e-27, dErgPerEV = 1.602176634e-12;
+      const double dCCGS = 2.99792458e10;
+      double dHbarOverMCGS = dHbarCGS*dCCGS*dCCGS/(param.dFDMMass_eV*dErgPerEV);
+      double dLenCM = param.dKpcUnit*KPCCM;
+      param.dFDMHbarOverM = dHbarOverMCGS*param.dSecUnit/(dLenCM*dLenCM);
+      CkPrintf("FDM: m = %g eV, hbar/m = %g cm^2/s = %g code units; nSmoothFDM %d, dFDMFacQf %g, dEtaFDM %g, iFDMHMode %d, bFDMDiss %d (alpha %g, cap %g), bFDMSoftH %d\n",
+               param.dFDMMass_eV, dHbarOverMCGS, param.dFDMHbarOverM,
+               param.nSmoothFDM, param.dFDMFacQf, param.dEtaFDM,
+               param.iFDMHMode, param.bFDMDiss, param.dFDMDissAlpha,
+               param.dFDMDissCap, param.bFDMSoftH);
+  }
+#endif
+#ifdef MHD
+  // Every path through setupICs loads B from file in physical units,
+  // whether from the tipsy .BField array or from an output dump.
+  bBFieldFromFile = 1;
+#endif
   
   param.externalForce.CheckParams(prm, param);
+#ifdef OUTURBDRIVER
+  initOuturb();
+#endif
 #ifdef COLLISION
   if(param.bCollision)
       param.collision.CheckParams(prm, param);
@@ -2717,20 +3946,12 @@ void Main::setupICs() {
 #ifdef COLLISION
   ofsLog << " COLLISION";
 #endif
-#ifdef CMK_USE_SSE2
-  ofsLog << " CMK_USE_SSE2";
-#endif
-#ifdef CMK_USE_AVX
-  ofsLog << " CMK_USE_AVX";
-#endif
+  ofsLog << " SIMD_WIDTH=" << simdCosmoWidth;  // gravity lanes (SimdUtils.h)
 #ifdef COSMO_FLOAT
   ofsLog << " COSMO_FLOAT";
 #endif
 #ifdef CHANGESOFT
   ofsLog << " CHANGESOFT";
-#endif
-#ifdef EPSACCH
-  ofsLog << " EPSACCH";
 #endif
 #ifdef COOLING_NONE
   ofsLog << " COOLING_NONE";
@@ -2771,6 +3992,40 @@ void Main::setupICs() {
 #ifdef CULLENALPHA
   ofsLog << " CULLENALPHA";
 #endif
+#ifdef PUSH_GRAVITY
+  ofsLog << " PUSH_GRAVITY";
+#endif
+#ifdef MHD
+  ofsLog << " MHD";
+  ofsLog << " MHD_B_VAR=" << mhdBVarName();
+#endif
+#ifdef OUTURBDRIVER
+  ofsLog << " OUTURBDRIVER";
+#endif
+#ifdef CORRPARTITION
+  ofsLog << " CORRPARTITION";
+#endif
+#ifdef CORRPARTITION_ENTROPY_CLEANING
+  ofsLog << " CORRPARTITION_ENTROPY_CLEANING";
+#endif
+#ifdef SPIN
+  ofsLog << " SPIN";
+#endif
+#ifdef ISPH
+  ofsLog << " ISPH";
+#endif
+#ifdef RECONSTRUCTION
+  ofsLog << " RECONSTRUCTION";
+#endif
+#ifdef PHYSVISC
+  ofsLog << " PHYSVISC";
+#endif
+#ifdef PHYSALPHA
+  ofsLog << " PHYSALPHA";
+#endif
+#ifdef BAROTROPIC
+  ofsLog << " BAROTROPIC";
+#endif
 #ifdef VSIGVISC
   ofsLog << " VSIGVISC";
 #endif
@@ -2786,8 +4041,14 @@ void Main::setupICs() {
 #ifdef DTADJUST
   ofsLog << " DTADJUST";
 #endif
+#if OPTIMIZEDKERNEL == 1
+  ofsLog << " OPTIMIZEDKERNEL";
+#endif
 #if WENDLAND == 1
   ofsLog << " WENDLAND";
+#endif
+#if WENDLANDC2 == 1
+  ofsLog << " WENDLANDC2";
 #endif
 #if M4KERNEL == 1
   ofsLog << " M4KERNEL";
@@ -2800,6 +4061,9 @@ void Main::setupICs() {
 #endif
 #ifdef SUPERBUBBLE
   ofsLog << " SUPERBUBBLE";
+#endif
+#ifdef HYPCOND
+  ofsLog << " HYPCOND";
 #endif
 #ifdef JEANSSOFT
   ofsLog << " JEANSSOFT";
@@ -2858,6 +4122,26 @@ void Main::setupICs() {
 	  }
     }
   ofsLog << endl;
+  ofsLog << "# dTuFac: "
+	 << param.dGasConst/(param.dConstGamma-1)/param.dMeanMolWeight << endl;
+  if(prmSpecified(prm, "dMsolUnit") && prmSpecified(prm, "dKpcUnit")) {
+      // Code units to cgs; "(z=0)": comoving quantities at a = 1.
+      ofsLog << "# dErgPerGmUnit: " << param.dErgPerGmUnit << endl;
+      ofsLog << "# dGmPerCcUnit (z=0): " << param.dGmPerCcUnit << endl;
+      ofsLog << "# dSecUnit: " << param.dSecUnit << " ("
+             << param.dSecUnit/SECONDSPERYEAR/1e6 << " Myr)" << endl;
+      ofsLog << "# dKmPerSecUnit (z=0): "
+             << sqrt(GCGS*param.dMsolUnit*MSOLG/(param.dKpcUnit*KPCCM))/1e5
+             << endl;
+      // B to Gauss: the magnetic pressure is B^2/2 in code units and
+      // B^2/(8 pi) in Gauss, so B_G = B sqrt(4 pi rho_unit u_unit).
+      ofsLog << "# dGaussUnit (z=0): "
+             << sqrt(4.0*M_PI*param.dGmPerCcUnit*param.dErgPerGmUnit) << endl;
+#ifdef MHD
+      if(param.csm->bComove)
+          ofsLog << "# B in Gauss: B dGaussUnit a^-3/2" << endl;
+#endif
+      }
   ofsLog.close();
   CkMustAssert(bool(ofsLog), "Error closing log file");
 
@@ -2954,20 +4238,26 @@ Main::restart(CkCheckpointStatusMsg *msg)
                     sizeof(double),"eta", "Time integration accuracy");
 	prmAddParam(prm,"dEtaCourant",paramDouble,&param.dEtaCourant,
 		    sizeof(double),"etaC", "<Courant criterion> = 0.4");
+	prmAddParam(prm,"dEtaStiff",paramDouble,&param.dEtaStiff,
+		    sizeof(double),"etaStiff",
+		    "<ISPH stiffness step: dt <= dEtaStiff/omega of a particle's own faces, 0 = off> = 1.0");
 	prmAddParam(prm,"dEtauDot",paramDouble,&param.dEtauDot,
 		    sizeof(double),"etau", "<uDot criterion> = 0.25");
 	prmAddParam(prm,"dEtaDiffusion",paramDouble,&param.dEtaDiffusion,sizeof(double),
                     "etadiff", "<Diffusion dt criterion> = 0.1");
 	prmAddParam(prm,"nIOProcessor",paramInt,&param.nIOProcessor,
 		    sizeof(int), "npio",
-		    "number of simultaneous I/O processors = 0 (all)");
+		    "number of simultaneous I/O processors = 0 (one per process)");
 	prmAddParam(prm, "nBucket", paramInt, &bucketSize,
-		    sizeof(int),"b", "Particles per Bucket (default: 12)");
+		    sizeof(int),"b", "Particles per Bucket (default: 24)");
 	prmAddParam(prm, "nCacheDepth", paramInt, &param.cacheLineDepth,
 		    sizeof(int),"d", "Cache Line Depth (default: 4)");
 	prmAddParam(prm, "bConcurrentSph", paramBool, &param.bConcurrentSph,
 		    sizeof(int),"consph",
 		    "Enable SPH running concurrently with Gravity");
+	prmAddParam(prm, "bNodeShuffle", paramBool, &param.bNodeShuffle,
+		    sizeof(int),"nodeshuffle",
+		    "Aggregate domain decomposition particle exchange per node");
 	prmAddParam(prm, "bFastGas", paramBool, &param.bFastGas,
 		    sizeof(int),"Fgas", "Fast Gas Method");
 	prmAddParam(prm,"dFracFastGas",paramDouble,&param.dFracFastGas,
@@ -2995,9 +4285,48 @@ Main::restart(CkCheckpointStatusMsg *msg)
 		    "Minimum active particles for load balancing");
 	prmAddParam(prm, "dFracNoDomainDecomp", paramDouble,
 		    &param.dFracNoDomainDecomp, sizeof(double),"fndd",
-		    "Fraction of active particles for no new DD = 0.0");
+		    "Fraction of active particles for no new DD = 0.2");
+	prmAddParam(prm, "dFracNoTPReplication", paramDouble,
+		    &param.dFracNoTPReplication, sizeof(double),"fntpr",
+		    "Fraction of active particles below which TP replication is skipped = 0.05");
 	prmAddParam(prm, "bUseCkLoopPar", paramBool, &param.bUseCkLoopPar, sizeof(int),
 		    "useckloop", "enable CkLoop to parallelize within node");
+	param.bCoolCkLoop = 1;
+	prmAddParam(prm, "bCoolCkLoop", paramBool, &param.bCoolCkLoop,
+		    sizeof(int), "coolckloop",
+		    "<Share each piece's cooling among the PEs of its process with CkLoop (needs +useckloop)> = 1");
+	param.bFuseSubsteps = 1;
+	prmAddParam(prm, "bFuseSubsteps", paramBool, &param.bFuseSubsteps,
+		    sizeof(int), "fusesub",
+		    "<Run the particle updates between the force calculations of a substep in three broadcasts> = 1");
+	param.nMaxStaleKeys = 32;
+	prmAddParam(prm, "nMaxStaleKeys", paramInt, &param.nMaxStaleKeys,
+		    sizeof(int), "nstale",
+		    "<Push-gravity substeps in a row that keep the particle keys and order (no new keys, no re-sort; the tree is rebuilt on the old keys from the current positions)> = 32");
+	param.bFBCkLoop = 1;
+	prmAddParam(prm, "bFBCkLoop", paramBool, &param.bFBCkLoop,
+		    sizeof(int), "fbckloop",
+		    "<Share each piece's stellar feedback among the PEs of its process with CkLoop (needs +useckloop)> = 1");
+	param.bShareSmoothWalk = 1;
+	prmAddParam(prm, "bShareSmoothWalk", paramBool, &param.bShareSmoothWalk,
+		    sizeof(int), "swck",
+		    "<Share the bucket walks of the density, marking and pressure (-pgather 2) passes among idle PEs of the process with CkLoop (needs +useckloop)> = 1");
+	param.bCompactSph = 1;
+	prmAddParam(prm, "bCompactSph", paramBool, &param.bCompactSph,
+		    sizeof(int), "compactsph",
+		    "<The pre-force and pressure passes send other processes and PEs only the particle fields they read and write back> = 1");
+	param.nBallQueryMax = 100000;
+	prmAddParam(prm, "nBallQueryMax", paramInt, &param.nBallQueryMax,
+		    sizeof(int), "bqmax",
+		    "<Most active gas particles for which the pre-force and gather pressure passes ask each other process once for the neighbours inside their balls, instead of fetching nodes and buckets; 0: off> = 100000");
+#ifdef PUSH_GRAVITY
+	param.dPushPerProcess = 500;
+	prmAddParam(prm, "dPushPerProcess", paramDouble, &param.dPushPerProcess, sizeof(double), "pushpp",
+		    "<Push gravity while active particles are fewer than this many per process; 0: off> = 500");
+	param.dPushActives = 40000;
+	prmAddParam(prm, "dPushActives", paramDouble, &param.dPushActives, sizeof(double), "pushact",
+		    "<From 16 processes up, push gravity while active particles are fewer than this many (instead of -pushpp per process); 0: -pushpp at any process count> = 40000");
+#endif
 
         int processSimfile = 0; 
 	if(!prmArgProc(prm,CmiGetArgc(args->argv),args->argv,processSimfile)) {
@@ -3030,8 +4359,12 @@ Main::restart(CkCheckpointStatusMsg *msg)
     if(param.bFeedback && param.feedback->sn.bUseStoch)
         initLWData();
 #endif
-        if(param.bStarForm || param.bFeedback || param.iSIDMSelect)
-            treeProxy.initRand(param.iRandomSeed, CkCallbackResumeThread());
+#ifdef OUTURBDRIVER
+        initOuturb();
+#endif
+        // No initRand here: each TreePiece's rndGen comes back from the
+        // checkpoint, and re-seeding it would make the restarted run
+        // differ from the uninterrupted one.
         DumpFrameInit(dTime0, 0.0, bIsRestarting);
         timings.resize(PHASE_FEEDBACK+1);
         nActiveGrav = nTotalParticles;
@@ -3075,23 +4408,35 @@ Main::initialForces()
   CkPrintf("Initial ");
   domainDecomp(0);
 
-#ifdef PUSH_GRAVITY
-  treeProxy.findTotalMass(CkCallbackResumeThread());
-#endif
   
   // Balance load initially after decomposition
   loadBalance(-1);
 
   /******** Tree Build *******/
+#ifdef FDM
+  // bFDMSoftH: only the tree rebuilt after the FDM density pass is replicated
+  const int bFDMSoftH = param.bFDM && param.bFDMSoftH;
+  buildTree(0, !bFDMSoftH);
+#else
   buildTree(0);
+#endif
 
+	
   if(verbosity)
       memoryStats();
   
   CkCallback cbGravity(CkCallback::resumeThread);  // needed below to wait for gravity
 
+#ifdef FDM
+  if(bFDMSoftH)
+      fdmDensitySoftH(0);
+#endif
   double gravStartTime;
   startGravity(cbGravity, 0, &gravStartTime);
+#ifdef CUDA
+  // This phase also sets up SPH: not a sample of the gravity phase
+  iGravPathPending = -1;
+#endif
   if(param.bDoExternalForce)
       externalForce(0);
   if(param.bDoGas) {
@@ -3099,7 +4444,16 @@ Main::initialForces()
       starCenterOfMass();
       // Initialize SPH
       initSph();
+#ifdef OUTURBDRIVER
+      // Store the first driving sample and add it to the gas
+      outurbBeginStep(0);
+      outurbAccel(0);
+#endif
       }
+#ifdef FDM
+  if(param.bFDM)
+      doFDM(0, bFDMSoftH);
+#endif
 
   waitForGravity(cbGravity, gravStartTime, 0);
 
@@ -3189,10 +4543,34 @@ Main::doSimulation()
 #else
     advanceBigStep(iStep-1);
 #endif
+#ifdef OUTURBDRIVER
+    outurbCorrectBulkMotion();
+#endif
 
     double stepTime = CkWallTimer() - startTime;
     ckout << "Big step " << iStep << " took " << stepTime << " seconds."
 	  << endl;
+    if(param.nBallQueryMax > 0) {
+        CkReductionMsg *msg;
+        dMProxy.ballQueryStats(CkCallbackResumeThread((void*&)msg));
+        const int64_t *n = (const int64_t *)msg->getData();
+        // In the order of BallQueryStat (smooth.cpp)
+        CkPrintf("Ball queries: %ld pieces, %ld queries + %ld to processes"
+                 " that replies named (%ld times every process),"
+                 " %ld particles for %ld bucket entries (%.1f MB),"
+                 " %ld dtNew returned; check: %ld lists,"
+                 " %ld differ; %.1f us from a piece's query to its last"
+                 " reply, %.1f us to answer a query; %ld pieces with a"
+                 " reply over the limit\n",
+                 (long)n[0], (long)n[1], (long)n[7],
+                 (long)n[6], (long)n[2], (long)n[11], n[12]/1048576.0,
+                 (long)n[5], (long)n[3], (long)n[4],
+                 n[0] > 0 ? 1e-3*n[8]/n[0] : 0.0,
+                 n[1] + n[7] > 0 ? 1e-3*n[9]/(n[1] + n[7]) : 0.0,
+                 (long)n[10]);
+        delete msg;
+        }
+    flushMainOutput(true);
     writeTimings(iStep);
 
 #ifdef CUDA
@@ -3316,7 +4694,6 @@ Main::doSimulation()
 	      DivVOutputParams pDivVOut(achFile, param.iBinaryOut, 0.0);
 	      PDVOutputParams pPDVOut(achFile, param.iBinaryOut, 0.0);
 	      MuMaxOutputParams pMuMaxOut(achFile, param.iBinaryOut, 0.0);
-	      BSwOutputParams pBSwOut(achFile, param.iBinaryOut, 0.0);
 	      CsOutputParams pCsOut(achFile, param.iBinaryOut, 0.0);
               if (param.iBinaryOut) {
 #ifdef SUPERBUBBLE
@@ -3336,8 +4713,6 @@ Main::doSimulation()
                   outputBinary(pPDVOut, param.bParaWrite,
                       CkCallbackResumeThread());
                   outputBinary(pMuMaxOut, param.bParaWrite,
-                      CkCallbackResumeThread());
-                  outputBinary(pBSwOut, param.bParaWrite,
                       CkCallbackResumeThread());
                   outputBinary(pCsOut, param.bParaWrite,
                       CkCallbackResumeThread());
@@ -3362,7 +4737,6 @@ Main::doSimulation()
                   writeProxy[0].outputASCII(pDivVOut, param.bParaWrite, CkCallbackResumeThread());
                   writeProxy[0].outputASCII(pPDVOut, param.bParaWrite, CkCallbackResumeThread());
                   writeProxy[0].outputASCII(pMuMaxOut, param.bParaWrite, CkCallbackResumeThread());
-                  writeProxy[0].outputASCII(pBSwOut, param.bParaWrite, CkCallbackResumeThread());
                   writeProxy[0].outputASCII(pCsOut, param.bParaWrite, CkCallbackResumeThread());
 #ifndef COOLING_NONE
                   if(param.bGasCooling) {
@@ -3410,10 +4784,10 @@ Main::doSimulation()
           buildTree(0);
 	  
 	  ckout << "Calculating total densities ...";
-	  DensitySmoothParams pDen(TYPE_GAS|TYPE_DARK|TYPE_STAR, 0);
+	  DensitySmoothParams pDen(iTypeTotalDensity(param), 0);
 	  startTime = CkWallTimer();
 	  double dfBall2OverSoft2 = 0.0;
-	  treeProxy.startSmooth(&pDen, 1, param.nSmooth, dfBall2OverSoft2,
+	  treeProxy.startSmooth(prepareSmoothParams(&pDen), 1, param.nSmooth, dfBall2OverSoft2,
 					 CkCallbackResumeThread());
 	  ckout << " took " << (CkWallTimer() - startTime) << " seconds."
 		<< endl;
@@ -3423,7 +4797,7 @@ Main::doSimulation()
 
           ckout << "Recalculating densities ...";
           startTime = CkWallTimer();
-	  treeProxy.startReSmooth(&pDen, CkCallbackResumeThread());
+	  treeProxy.startReSmooth(prepareSmoothParams(&pDen), CkCallbackResumeThread());
           ckout << " took " << (CkWallTimer() - startTime) << " seconds." << endl;
 #endif
 	  treeProxy.finishNodeCache(CkCallbackResumeThread());
@@ -3595,48 +4969,110 @@ void
 Main::calcEnergy(double dTime, double wallTime, const char *achLogFileName)
 {
     CkReductionMsg *msg;
+    CkReductionMsg *msg2;
+    CkReductionMsg *msg3;
     treeProxy.calcEnergy(CkCallbackResumeThread((void*&)msg));
-    double *dEnergy = (double *) msg->getData();
+    treeProxy.calcMaxVals(CkCallbackResumeThread((void*&)msg2));
+    treeProxy.calcMinVals(CkCallbackResumeThread((void*&)msg3));
+    double *dSum = (double *) msg->getData();
+    double *dMax = (double *) msg2->getData();
+    double *dMin = (double *) msg3->getData();
     static int first = 1;
 
     FILE *fpLog = fopen(achLogFileName, "a");
-    
+
     double a = csmTime2Exp(param.csm, dTime);
-    
+    double T = dSum[ES_T];
+    double U = dSum[ES_U];
+    if(!param.bDoGravity) U *= 2.0;
+    double Eth = dSum[ES_ETH];
+    double Emag = dSum[ES_EMAG];
+    double EClean = dSum[ES_ECLEAN];
+    // Expansion work, as in gasoline's msrCalcEandL
+    double dWexp = (5.0 - 3.0*param.dConstGamma)*Eth + Emag + EClean;
+
     if(first && (!bIsRestarting || dTimeOld == 0.0)) {
-	fprintf(fpLog, "# time redshift TotalEVir TotalE Kinetic Virial Potential TotalECosmo Ethermal Lx Ly Lz Wallclock\n");
+	// Columns 1-56 are gasoline's log line (main.c, msrCalcEandL) in the
+	// same order and with the same definitions; quantities ChaNGa does not
+	// compute are written as 0.  ChaNGa-only diagnostics follow from 57.
+	fprintf(fpLog, "# [dTime] [z] [E] [T] [U] [Eth] [Emag] [EClean] [S] [Se] [Lx] [Ly] [Lz] [Llinx] [Lliny] [Llinz] [cmx] [cmy] [cmz] [MWxy] [MWyz] [MWzx] [RSx] [RSy] [RSz] [VdivBsum] [Vsys] [divBerrAvg] [divBerrMax] [alphaAvg] [alphaMax] [betaMax] [betaAvg] [betaMin] [etaresAvg] [kinviscAvg] [Prandtl] [rmsmach] [vrms] [rhogasAvg] [rhogasMax] [Q1Avg] [Q1Max] [Q2Avg] [Q2Max] [E0Avg] [E0Max] [Q4Avg] [Q4Max] [WallTime] [dWMax] [dIMax] [dEMax] [dMultiEff] [nMerged] [Hcross] [Brms] [TotalEVir] [Evir] [TotalECosmo] [Lerrx] [Lerry] [Lerrz]"
+#ifdef MHD_ENERGYDEBUG
+		" [EDebug]"
+#endif
+		"\n");
 	dEcosmo = 0.0;
-	first = 0;
 	}
-    else {
+    else if(param.csm->bComove) {
 	/*
-	 * Estimate integral (\\dot a*U*dt) over the interval.
+	 * Estimate integral (\dot a*U*dt) over the interval.
 	 * Note that this is equal to integral (W*da) and the latter
 	 * is more accurate when a is changing rapidly.
 	 */
-	if(param.csm->bComove) {
-	    dEcosmo += 0.5*(a - csmTime2Exp(param.csm, dTimeOld))
-		*(dEnergy[2] + dUOld);
-	    }
-	first = 0;
+	double aOld = csmTime2Exp(param.csm, dTimeOld);
+	dEcosmo += 0.5*(a - aOld)*(U + dUOld);
+	dEcosmo += 0.5*(a*dWexp + aOld*dWexpOld)*(a - aOld);
 	}
-
-    dUOld = dEnergy[2];
-    dEnergy[2] *= a;
-    dEnergy[1] *= a;
+    first = 0;
+    dUOld = U;
+    dWexpOld = dWexp;
     dTimeOld = dTime;
+    U *= a;
+    double Evir = a*dSum[ES_EVIR];
+
+    double vrms = sqrt(dSum[ES_VRMS]/nTotalParticles);
+    double rmsmach = 0.0, divBerrAvg = 0.0, alphaAvg = 0.0, rhogasAvg = 0.0;
+    double Q1Avg = 0.0, Q2Avg = 0.0, E0Avg = 0.0, Q4Avg = 0.0, Brms = 0.0;
+    if(nTotalSPH > 0) {
+	rmsmach = sqrt(dSum[ES_RMSMACH]/nTotalSPH);
+	divBerrAvg = dSum[ES_DIVBERR]/nTotalSPH;
+	alphaAvg = dSum[ES_ALPHA]/nTotalSPH;
+	rhogasAvg = dSum[ES_RHOGAS]/nTotalSPH;
+	Q1Avg = dSum[ES_Q1]/nTotalSPH;
+	Q2Avg = dSum[ES_Q2]/nTotalSPH;
+	E0Avg = dSum[ES_E0]/nTotalSPH;
+	Q4Avg = dSum[ES_Q4]/nTotalSPH;
+	Brms = sqrt(dSum[ES_B2]/nTotalSPH);
+	}
+    double betaAvg = (dSum[ES_B2] > 0.0 ? dSum[ES_BETA]/dSum[ES_B2] : 0.0);
+
     double z = 1.0/a - 1.0;
-    double dEtotal = dEnergy[0] + dEnergy[2] - dEcosmo + a*a*dEnergy[6];
+    double E = T + U - dEcosmo + a*a*(Eth + Emag + EClean);
     // Energy using the virial of Clausius
-    double dEtotalVir = dEnergy[0] + dEnergy[1] - dEcosmo + a*a*dEnergy[6];
-    
-    fprintf(fpLog, "%g %g %g %g %g %g %g %g %g %g %g %g %g\n", dTime, z,
-	    dEtotalVir, dEtotal, dEnergy[0], dEnergy[1], dEnergy[2], dEcosmo,
-	    dEnergy[6], dEnergy[3], dEnergy[4],
-	    dEnergy[5], wallTime);
+    double EVirTot = T + Evir - dEcosmo + a*a*(Eth + Emag + EClean);
+    fprintf(fpLog, "%.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e"
+	    " %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e"
+	    " %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e"
+	    " %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e"
+	    " %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e %.12e"
+	    " %.4e %.4e %.4e %.4e %.4e %.4e %.12e"
+	    " %.12e %.12e %.12e %.12e %.12e %.12e %.12e",
+	    dTime, z, E, T, U, Eth, Emag, EClean, dSum[ES_S], dSum[ES_SE],
+	    dSum[ES_LX], dSum[ES_LY], dSum[ES_LZ],
+	    dSum[ES_LLINX], dSum[ES_LLINY], dSum[ES_LLINZ],
+	    dSum[ES_CMX]/dSum[ES_MASS], dSum[ES_CMY]/dSum[ES_MASS],
+	    dSum[ES_CMZ]/dSum[ES_MASS],
+	    dSum[ES_MWX], dSum[ES_MWY], dSum[ES_MWZ],
+	    dSum[ES_RSX], dSum[ES_RSY], dSum[ES_RSZ],
+	    dSum[ES_VDIVB], dSum[ES_VSYS], divBerrAvg, dMax[EM_DIVBERR],
+	    alphaAvg, dMax[EM_ALPHA], dMax[EM_BETA], betaAvg, dMin[0],
+	    0.0, 0.0, 0.0,	// [etaresAvg] [kinviscAvg] [Prandtl]: no PRANDTL
+	    rmsmach, vrms, rhogasAvg, dMax[EM_RHOGAS],
+	    Q1Avg, dMax[EM_Q1], Q2Avg, dMax[EM_Q2],
+	    E0Avg, dMax[EM_E0], Q4Avg, dMax[EM_Q4],
+	    wallTime,
+	    0.0, 0.0, 0.0, 0.0, 0.0,	// [dWMax] [dIMax] [dEMax] [dMultiEff] [nMerged]
+	    dSum[ES_HCROSS],
+	    Brms, EVirTot, Evir, dEcosmo,
+	    dSum[ES_LERRX], dSum[ES_LERRY], dSum[ES_LERRZ]);
+#ifdef MHD_ENERGYDEBUG
+    // the energy the divergence cleaning removed so far: E + EDebug is conserved
+    fprintf(fpLog, " %.12e", dSum[ES_EDEBUG]);
+#endif
+    fprintf(fpLog, "\n");
     fclose(fpLog);
-    
     delete msg;
+    delete msg2;
+    delete msg3;
 }
 
 #include <errno.h>
@@ -3798,9 +5234,22 @@ void Main::writeOutput(int iStep)
     MFormOutputParams pMFormOut(achFile, param.iBinaryOut, dOutTime);
     coolontimeOutputParams pcoolontimeOut(achFile, param.iBinaryOut, dOutTime);
     ESNRateOutputParams pESNRateOut(achFile, param.iBinaryOut, dOutTime);
-#ifdef CULLENALPHA
+#if defined (CULLENALPHA) || defined (CORRPARTITION)
     AlphaOutputParams pAlphaOut(achFile, param.iBinaryOut, dOutTime);
+#endif
+    AccOutputParams pAcc(achFile, param.iBinaryOut, dOutTime);
+
+#ifdef CULLENALPHA 
     DvDsOutputParams pDvDsOut(achFile, param.iBinaryOut, dOutTime);
+#endif
+#ifdef MHD
+    BFieldOutputParams pBFieldOut(achFile, param.iBinaryOut, dOutTime);
+    CurlBFieldOutputParams pCurlBFieldOut(achFile, param.iBinaryOut, dOutTime);
+    DivBFieldOutputParams pDivBFieldOut(achFile, param.iBinaryOut, dOutTime);
+    BCleanFieldOutputParams pBCleanFieldOut(achFile, param.iBinaryOut, dOutTime);
+#endif
+#ifdef HYPCOND
+    QCondOutputParams pQCondOut(achFile, param.iBinaryOut, dOutTime);
 #endif
 #ifndef COOLING_NONE
     Cool0OutputParams pCool0Out(achFile, param.iBinaryOut, dOutTime);
@@ -3837,9 +5286,21 @@ void Main::writeOutput(int iStep)
 
     if (param.iBinaryOut) {
         outputBinary(pRung, param.bParaWrite, CkCallbackResumeThread());
+	outputBinary(pAcc, param.bParaWrite, CkCallbackResumeThread());
+#if defined (CULLENALPHA) || defined (CORRPARTITION)
+        outputBinary(pAlphaOut, param.bParaWrite, CkCallbackResumeThread());
+#endif
 #ifdef CULLENALPHA
-	outputBinary(pAlphaOut, param.bParaWrite, CkCallbackResumeThread());
 	outputBinary(pDvDsOut, param.bParaWrite, CkCallbackResumeThread());
+#endif
+#ifdef MHD
+	outputBinary(pBFieldOut, param.bParaWrite, CkCallbackResumeThread());
+  outputBinary(pCurlBFieldOut, param.bParaWrite, CkCallbackResumeThread());
+  outputBinary(pDivBFieldOut, param.bParaWrite, CkCallbackResumeThread());
+  outputBinary(pBCleanFieldOut, param.bParaWrite, CkCallbackResumeThread());
+#endif
+#ifdef HYPCOND
+        outputBinary(pQCondOut, param.bParaWrite, CkCallbackResumeThread());
 #endif
         if (param.bStarForm || param.bFeedback) {
 #ifdef SUPERBUBBLE
@@ -3918,6 +5379,20 @@ void Main::writeOutput(int iStep)
                                CkCallbackResumeThread());
         writeProxy[0].outputASCII(pDvDsOut, param.bParaWrite,
                                CkCallbackResumeThread());
+#endif
+#ifdef MHD
+        writeProxy[0].outputASCII(pBFieldOut, param.bParaWrite,
+				 CkCallbackResumeThread());
+        writeProxy[0].outputASCII(pCurlBFieldOut, param.bParaWrite,
+          CkCallbackResumeThread());
+        writeProxy[0].outputASCII(pDivBFieldOut, param.bParaWrite,
+          CkCallbackResumeThread());
+        writeProxy[0].outputASCII(pBCleanFieldOut, param.bParaWrite,
+          CkCallbackResumeThread());
+#endif
+#ifdef HYPCOND
+        writeProxy[0].outputASCII(pQCondOut, param.bParaWrite,
+                                  CkCallbackResumeThread());
 #endif
 	if (param.bStarForm || param.bFeedback) {
 #ifdef SUPERBUBBLE
@@ -4007,6 +5482,45 @@ void Main::writeOutput(int iStep)
             }
 	}
       
+#ifdef FDM
+    if(param.bFDM) {
+        // Dark-particle density (gather), Q, -grad Q and grad ln rho
+        // (comoving)
+        FDMRhoOutputParams pFDMRho(achFile, param.iBinaryOut, dOutTime);
+        FDMQOutputParams pFDMQ(achFile, param.iBinaryOut, dOutTime);
+#ifdef FDM_DEBUG
+        FDMAccOutputParams pFDMAcc(achFile, param.iBinaryOut, dOutTime);
+#endif
+        FDMGradOutputParams pFDMGrad(achFile, param.iBinaryOut, dOutTime);
+        FDMEOutputParams pFDME(achFile, param.iBinaryOut, dOutTime);
+        if(param.iBinaryOut) {
+            outputBinary(pFDMRho, param.bParaWrite, CkCallbackResumeThread());
+            outputBinary(pFDMQ, param.bParaWrite, CkCallbackResumeThread());
+#ifdef FDM_DEBUG
+            outputBinary(pFDMAcc, param.bParaWrite, CkCallbackResumeThread());
+#endif
+            outputBinary(pFDMGrad, param.bParaWrite, CkCallbackResumeThread());
+            if(param.bFDMDiss)
+                outputBinary(pFDME, param.bParaWrite, CkCallbackResumeThread());
+            }
+        else {
+            writeProxy[0].outputASCII(pFDMRho, param.bParaWrite,
+                                      CkCallbackResumeThread());
+            writeProxy[0].outputASCII(pFDMQ, param.bParaWrite,
+                                      CkCallbackResumeThread());
+#ifdef FDM_DEBUG
+            writeProxy[0].outputASCII(pFDMAcc, param.bParaWrite,
+                                      CkCallbackResumeThread());
+#endif
+            writeProxy[0].outputASCII(pFDMGrad, param.bParaWrite,
+                                      CkCallbackResumeThread());
+            if(param.bFDMDiss)
+                writeProxy[0].outputASCII(pFDME, param.bParaWrite,
+                                          CkCallbackResumeThread());
+            }
+        }
+#endif
+
     if(verbosity)
 	ckout << " took " << (CkWallTimer() - startTime) << " seconds."
 	      << endl;
@@ -4020,10 +5534,10 @@ void Main::writeOutput(int iStep)
 
 	if(verbosity)
 	    ckout << "Calculating total densities ...";
-	DensitySmoothParams pDen(TYPE_GAS|TYPE_DARK|TYPE_STAR, 0);
+	DensitySmoothParams pDen(iTypeTotalDensity(param), 0);
 	startTime = CkWallTimer();
 	double dfBall2OverSoft2 = 0.0;
-	treeProxy.startSmooth(&pDen, 1, param.nSmooth, dfBall2OverSoft2,
+	treeProxy.startSmooth(prepareSmoothParams(&pDen), 1, param.nSmooth, dfBall2OverSoft2,
 			      CkCallbackResumeThread());
 	treeProxy.finishNodeCache(CkCallbackResumeThread());
 
@@ -4042,6 +5556,11 @@ void Main::writeOutput(int iStep)
 	      << endl;
 
 	if(param.bDoGas) {	// recalculate gas densities for timestep
+#ifdef CORRPARTITION
+	    // fDensity and fBall carry the gas state from step to step: put
+	    // back the values the total densities overwrote.
+	    treeProxy.restoreCorrDensity(param.nSmooth, CkCallbackResumeThread());
+#else
 	    if(verbosity)
 		ckout << "Recalculating gas densities ...";
 	    startTime = CkWallTimer();
@@ -4053,12 +5572,13 @@ void Main::writeOutput(int iStep)
             buildTree(0);
 	    DensitySmoothParams pDenGas(TYPE_GAS, 0);
 	    dfBall2OverSoft2 = 4.0*param.dhMinOverSoft*param.dhMinOverSoft;
-	    treeProxy.startSmooth(&pDenGas, 1, param.nSmooth, dfBall2OverSoft2,
+	    treeProxy.startSmooth(prepareSmoothParams(&pDenGas), 1, param.nSmooth, dfBall2OverSoft2,
 				  CkCallbackResumeThread());
 	    treeProxy.finishNodeCache(CkCallbackResumeThread());
 	    if(verbosity)
 		ckout << " took " << (CkWallTimer() - startTime) << " seconds."
 		      << endl;
+#endif
         }
     }
     if(param.nSteps != 0) {     // Get particles back to home
@@ -4083,46 +5603,90 @@ void Main::writeOutput(int iStep)
 /// @param iKickRung Rung (and above) about to be kicked.
 ///
 
-int Main::adjust(int iKickRung) 
+/// @brief Arguments of TreePiece::adjust() for rung iKickRung
+void Main::adjustArgs(int iKickRung, AdjustArgs &aa)
 {
-    CkReductionMsg *msg;
     double a = csmTime2Exp(param.csm,dTime);
     double dDiffCoeff = (param.dMetalDiffusionCoeff > param.dThermalDiffusionCoeff ? 
         param.dMetalDiffusionCoeff : param.dThermalDiffusionCoeff);
-    double startTime = CkWallTimer();
-    
-#ifdef COLLISION
-    treeProxy.adjust(iKickRung, param.collision.bCollStep, param.bEpsAccStep,
-             param.bGravStep, param.bKepStep, param.bSphStep, param.bViscosityLimitdt,
-		     param.dEta, param.dEtaCourant, param.dEtauDot,
-                     dDiffCoeff, param.dEtaDiffusion,
-                     param.dDelta, 1.0/(a*a*a), a,
-		     0.0,  /* set to dhMinOverSoft if we implement
-			      Gasoline's LowerSoundSpeed. */
-                     param.dResolveJeans/a,
-		     param.bDoGas,
-		     CkCallbackResumeThread((void*&)msg));
-#else
-    treeProxy.adjust(iKickRung, param.bEpsAccStep,
-             param.bGravStep, param.bSphStep, param.bViscosityLimitdt,
-		     param.dEta, param.dEtaCourant, param.dEtauDot,
-                     dDiffCoeff, param.dEtaDiffusion,
-                     param.dDelta, 1.0/(a*a*a), a,
-		     0.0,  /* set to dhMinOverSoft if we implement
-			      Gasoline's LowerSoundSpeed. */
-                     param.dResolveJeans/a,
-		     param.bDoGas,
-		     CkCallbackResumeThread((void*&)msg));
+#ifdef MHD
+    // The turbulent resistivity channel also scales diff(), as in gasoline.
+    if (param.dMagDiffTurb > dDiffCoeff) dDiffCoeff = param.dMagDiffTurb;
 #endif
+    // FDM: dt = dEtaFDM (a h)^2/(hbar/m) for dark particles, h = fBall/2
+    // comoving; 0 switches the criterion off.
+    double dFDMDtFac = 0.0;
+#ifdef FDM
+    if (param.bFDM && param.dEtaFDM > 0.0)
+        dFDMDtFac = param.dEtaFDM*a*a/param.dFDMHbarOverM;
+#endif
+    aa.iKickRung = iKickRung;
+    aa.bEpsAccStep = param.bEpsAccStep;
+    aa.bEpsAccH = param.bEpsAccH;
+    aa.bGravStep = param.bGravStep;
+    aa.bSphStep = param.bSphStep;
+    aa.bDoGas = param.bDoGas;
+    aa.dEta = param.dEta;
+    aa.dEtaCourant = param.dEtaCourant;
+    aa.dEtauDot = param.dEtauDot;
+    aa.dDiffCoeff = dDiffCoeff;
+    aa.dEtaDiffusion = param.dEtaDiffusion;
+    aa.dDelta = param.dDelta;
+    aa.dAccFac = 1.0/(a*a*a);
+    aa.dCosmoFac = a;
+    aa.dhMinOverSoft = 0.0;  /* set to dhMinOverSoft if we implement
+			        Gasoline's LowerSoundSpeed. */
+    aa.dResolveJeans = param.dResolveJeans/a;
+    aa.dFDMDtFac = dFDMDtFac;
+}
 
+/// @brief The maximum rung from the reduction of TreePiece::adjust().  When
+/// the top rung holds at most nTruncateRung particles it is truncated:
+/// iTruncRung is then the new top rung, else -1.
+int Main::adjustResult(int iKickRung, CkReductionMsg *msg, int &iTruncRung)
+{
     int iCurrMaxRung = ((int64_t *)msg->getData())[0];
     int64_t nMaxRung = ((int64_t *)msg->getData())[1];
+    iTruncRung = -1;
     if(nMaxRung <= param.nTruncateRung && iCurrMaxRung > iKickRung) {
 	if(verbosity)
 	    CkPrintf("n_CurrMaxRung = %ld, iCurrMaxRung = %d: promoting particles\n", nMaxRung, iCurrMaxRung);
 	iCurrMaxRung--;
-	treeProxy.truncateRung(iCurrMaxRung, CkCallbackResumeThread());
+	iTruncRung = iCurrMaxRung;
 	}
+    // Single stepping: here, not in adjust(), as the fused substeps adjust
+    // in closeSubstepFused()
+    if(param.bSingleStep)
+        treeProxy.SingleStep(iCurrMaxRung, iKickRung, CkCallbackResumeThread());
+    return iCurrMaxRung;
+}
+
+int Main::adjust(int iKickRung) 
+{
+    CkReductionMsg *msg;
+    AdjustArgs aa;
+    adjustArgs(iKickRung, aa);
+    double startTime = CkWallTimer();
+    
+#ifdef COLLISION
+    treeProxy.adjust(aa.iKickRung, param.collision.bCollStep, aa.bEpsAccStep,
+             aa.bEpsAccH, aa.bGravStep, param.bKepStep, aa.bSphStep,
+             aa.dEta, aa.dEtaCourant, aa.dEtauDot,
+             aa.dDiffCoeff, aa.dEtaDiffusion, aa.dDelta, aa.dAccFac,
+             aa.dCosmoFac, aa.dhMinOverSoft, aa.dResolveJeans, aa.dFDMDtFac,
+             aa.bDoGas, CkCallbackResumeThread((void*&)msg));
+#else
+    treeProxy.adjust(aa.iKickRung, aa.bEpsAccStep, aa.bEpsAccH, aa.bGravStep,
+             aa.bSphStep, aa.dEta, aa.dEtaCourant,
+             aa.dEtauDot, aa.dDiffCoeff, aa.dEtaDiffusion, aa.dDelta,
+             aa.dAccFac, aa.dCosmoFac, aa.dhMinOverSoft, aa.dResolveJeans,
+             aa.dFDMDtFac, aa.bDoGas, CkCallbackResumeThread((void*&)msg));
+#endif
+
+    int iTruncRung;
+    int iCurrMaxRung = adjustResult(iKickRung, msg, iTruncRung);
+    if(iTruncRung >= 0)
+	treeProxy.truncateRung(iTruncRung, CkCallbackResumeThread());
     if(param.sinks.bDoSinks) {
         int iCurrMaxRungGas = ((int64_t *)msg->getData())[2];
         int iCurrSinkRung = param.sinks.iSinkRung;
@@ -4137,6 +5701,27 @@ int Main::adjust(int iKickRung)
         CkPrintf("Adjust took %g seconds.\n", tAdjust);
     return iCurrMaxRung;
     }
+
+/// @brief Rung limiter between SPH neighbours when the initial rungs are
+/// set (bDtLimitInit).  The pressure loop's limiter compares with the
+/// neighbours' current steps, which are all the big step at the start, so
+/// the shells around a short-step region would start on long steps.  Each
+/// sweep moves the limit one shell out (two rungs): nMaxRung/2 sweeps.
+#ifdef DTADJUST
+void Main::limitInitialRungs(int nMaxRung)
+{
+    int nSweeps = nMaxRung/2;
+    if(nSweeps == 0) return;
+    double startTime = CkWallTimer();
+    buildTree(0);
+    DtLimitSmoothParams pLim(TYPE_GAS, 0, param.dDelta);
+    for(int i = 0; i < nSweeps; i++)
+        treeProxy.startReSmooth(prepareSmoothParams(&pLim), CkCallbackResumeThread());
+    treeProxy.finishNodeCache(CkCallbackResumeThread());
+    CkPrintf("Initial rung limiter: %d sweeps took %g seconds.\n", nSweeps,
+             CkWallTimer() - startTime);
+    }
+#endif
 
 ///
 /// @brief Count and print out the number of particles in each
@@ -4164,7 +5749,7 @@ void Main::rungStats()
 /// Calls TreePiece::countActive() and sets Main::nActiveGrav and
 /// Main::nActiveSPH.
 ///
-void Main::countActive(int activeRung) 
+void Main::countActive(int activeRung, bool bPrint)
 {
     CkReductionMsg *msg;
     treeProxy.countActive(activeRung, CkCallbackResumeThread((void*&)msg));
@@ -4173,8 +5758,9 @@ void Main::countActive(int activeRung)
     nActiveGrav = nActive[0];
     nActiveSPH = nActive[1];
     
-    ckout << "Gravity Active: " << nActive[0]
-	  << ", Gas Active: " << nActive[1] << endl ;
+    if(bPrint)
+        ckout << "Gravity Active: " << nActive[0]
+              << ", Gas Active: " << nActive[1] << endl ;
     
     delete msg;
     }
@@ -4524,7 +6110,16 @@ void Main::pup(PUP::er& p)
     p | dTime0;
     p | dEcosmo;
     p | dUOld;
+    p | dWexpOld;
     p | dTimeOld;
+#ifdef MHD
+    // the flux correction's target (bMHDFluxCorrect)
+    p | vFluxTarget0.x;
+    p | vFluxTarget0.y;
+    p | vFluxTarget0.z;
+    p | dFluxTargetTime0;
+    p | bFluxTargetSet;
+#endif
     p | param;
     p | vdOutTime;
     p | iOut;

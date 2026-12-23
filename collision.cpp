@@ -142,7 +142,7 @@ void Main::doNearCollisions(double dTime, double dDelta, int activeRung)
     CollisionSmoothParams pCS(TYPE_DARK, activeRung, dTime, dDelta,
        param.collision.bWall, param.collision.dWallPos,
        param.collision.iCollModel, 1, param.collision);
-    treeProxy.startReSmooth(&pCS, CkCallbackResumeThread());
+    treeProxy.startReSmooth(prepareSmoothParams(&pCS), CkCallbackResumeThread());
 
     // Make sure both near-colliders in each pair know about the event
     CkReductionMsg *msgChk;
@@ -210,7 +210,7 @@ void Main::doCollisions(double dTime, double dDelta, int activeRung, int iStep, 
         CollisionSmoothParams pCS(TYPE_DARK, activeRung, dTime, dDelta, 
            param.collision.bWall, param.collision.dWallPos,
            param.collision.iCollModel, 0, param.collision);
-        treeProxy.startReSmooth(&pCS, CkCallbackResumeThread());
+        treeProxy.startReSmooth(prepareSmoothParams(&pCS), CkCallbackResumeThread());
 
 	// Log the iOrder and iOrderCol of every particle that has an overlap
 	if (param.collision.bLogOverlaps) {

@@ -58,6 +58,8 @@ __device__ __constant__ EwtData ewt[NEWH];
 extern "C" void traceUserBracketEvent(int e, double beginT, double endT);
 extern "C" double CmiWallTimer();
 #endif
+/// Softened quadrupole for nodes up to this radius / softening (readonly)
+extern double dSoftQuadFrac;
 
 
 void allocatePinnedHostMemory(void **ptr, size_t size){
@@ -96,6 +98,7 @@ void DataManagerTransferLocalTree(void *moments, size_t sMoments,
                                   void *compactParts, size_t sCompactParts,
                                   size_t sVarParts,
 				  void **d_localMoments, void **d_compactParts, void **d_varParts,
+                                  void *activeList, size_t sActiveList, void **d_activeList,
 				  cudaStream_t stream, int numParticles,
                                   void *callback) {
 
@@ -119,6 +122,12 @@ void DataManagerTransferLocalTree(void *moments, size_t sMoments,
 
   cudaChk(cudaMemcpyAsync(*d_localMoments, moments, sMoments, cudaMemcpyHostToDevice, stream));
   cudaChk(cudaMemcpyAsync(*d_compactParts, compactParts, sCompactParts, cudaMemcpyHostToDevice, stream));
+  // Indices of the active particles, when only some are active
+  *d_activeList = nullptr;
+  if (activeList != nullptr) {
+    cudaChk(gpuMalloc(d_activeList, sActiveList, stream, funcTag));
+    cudaChk(cudaMemcpyAsync(*d_activeList, activeList, sActiveList, cudaMemcpyHostToDevice, stream));
+  }
 
 #ifndef CUDA_NO_KERNELS
   int numBlocks = (numParticles + (THREADS_PER_BLOCK - 1)) / THREADS_PER_BLOCK;
@@ -161,9 +170,9 @@ void DataManagerTransferRemoteChunk(void *moments, size_t sMoments,
   cudaChk(gpuPoolMalloc(d_remoteParts, sRemoteParts, stream, funcTag));
   cudaChk(cudaMemcpyAsync(*d_remoteMoments, moments, sMoments, cudaMemcpyHostToDevice, stream));
   cudaChk(cudaMemcpyAsync(*d_remoteParts, remoteParts, sRemoteParts, cudaMemcpyHostToDevice, stream));
-  // Synchronize stream so that d_remoteMoments and d_remoteParts will be
-  // available to other streams
-  cudaChk(cudaStreamSynchronize(stream));
+  // No host wait here: this stream also carries the local walk kernel, and the
+  // caller holds the node lock.  Kernels on other streams use d_remoteMoments
+  // and d_remoteParts only after the callback below has run.
 
   HAPI_TRACE_END(CUDA_XFER_REMOTE);
 
@@ -194,6 +203,7 @@ void DataManagerLocalTreeWalk(CudaRequest *data){
     data->d_localMoments,
     data->d_localParts,
     data->d_localVars,
+    data->d_activeList,
     data->firstParticle,
     data->lastParticle,
     data->rootIdx,
@@ -202,7 +212,8 @@ void DataManagerLocalTreeWalk(CudaRequest *data){
     data->nReplicas,
     data->fperiod,
     data->fperiodY,
-    data->fperiodZ
+    data->fperiodZ,
+    (cudatype)dSoftQuadFrac
     );
 #endif
 #endif
@@ -578,6 +589,9 @@ __device__ __forceinline__ void
 ldgTreeNode(CUDATreeNode &m, CudaMultipoleMoments *ptr) {
   m.radius        = __ldg(&(ptr->radius));
   m.soft          = __ldg(&(ptr->soft));
+#ifdef HEXADECAPOLE
+  m.softMinQ      = __ldg(&(ptr->softMinQ));
+#endif
   m.totalMass     = __ldg(&(ptr->totalMass));
   m.cm.x          = __ldg(&(ptr->cm.x));
   m.cm.y          = __ldg(&(ptr->cm.y));
@@ -603,6 +617,9 @@ __device__ __forceinline__ void
 ldgBucketNode(CUDABucketNode &m, CudaMultipoleMoments *ptr) {
   m.radius    = __ldg(&(ptr->radius));
   m.soft      = __ldg(&(ptr->soft));
+#ifdef HEXADECAPOLE
+  m.softMinQ  = __ldg(&(ptr->softMinQ));
+#endif
   m.totalMass = __ldg(&(ptr->totalMass));
   m.cm.x      = __ldg(&(ptr->cm.x));
   m.cm.y      = __ldg(&(ptr->cm.y));
@@ -646,6 +663,7 @@ __global__ void gpuLocalTreeWalk(
   CudaMultipoleMoments *moments,
   CompactPartData *particleCores,
   VariablePartData *particleVars,
+  const int *activeList,  // NULL: all particles; else firstParticle..lastParticle index this list
   int firstParticle,
   int lastParticle,
   int rootIdx,
@@ -654,7 +672,8 @@ __global__ void gpuLocalTreeWalk(
   int nReplicas,
   cudatype fperiod,
   cudatype fperiodY,
-  cudatype fperiodZ) {
+  cudatype fperiodZ,
+  cudatype softQuadFrac) {
 
   CUDABucketNode  myNode;
   CompactPartData myParticle;
@@ -695,9 +714,10 @@ __global__ void gpuLocalTreeWalk(
   int critical = stackDepth;
   int cond = 1;
 
-  for(int pidx = blockIdx.x*blockDim.x + threadIdx.x + firstParticle;
-      pidx <= lastParticle; pidx += gridDim.x*blockDim.x) {
-    
+  for(int ip = blockIdx.x*blockDim.x + threadIdx.x + firstParticle;
+      ip <= lastParticle; ip += gridDim.x*blockDim.x) {
+    int pidx = activeList ? activeList[ip] : ip;
+
     // initialize the variables belonging to current thread
     int nodePointer = particleCores[pidx].nodeId;
     ldgParticle(myParticle, &particleCores[pidx]);
@@ -734,13 +754,65 @@ __global__ void gpuLocalTreeWalk(
               addCudaVector3D(TARGET_NODE.cm, offset, TARGET_NODE.cm);
 
               int open = CUDA_openCriterionNode(TARGET_NODE, myNode, -1, theta,
-                                                thetaMono);
+                                                thetaMono, softQuadFrac);
+              // Boundary and NonLocalBucket nodes hold particles of other
+              // processes too, which only the CPU remote walk reaches: that
+              // walk alone decides about them (it opens every Boundary node
+              // and computes or opens every NonLocalBucket).  A decision made
+              // in both walks, here in float and there in double, can differ
+              // near the threshold and lose or double the non-local part.
+              if (TARGET_NODE.type == CudaBoundary
+                  || TARGET_NODE.type == CudaNonLocalBucket)
+                open = CONTAIN;
               int action = CUDA_OptAction(open, TARGET_NODE.type);
 
               critical = SP;
               cond = ((action == KEEP) && (open == CONTAIN || open == INTERSECT));
 
               if (action == COMPUTE) {
+#if defined (HEXADECAPOLE)
+                if (softQuadFrac > 0 && CUDA_openSoftening(TARGET_NODE, myNode)) {
+                  // as nodeBucketForceSoftQuad(): within the softening the
+                  // spline-softened quadrupole of the raw second moments,
+                  // outside it the hexadecapole
+                  r.x = myParticle.position.x - TARGET_NODE.cm.x;
+                  r.y = myParticle.position.y - TARGET_NODE.cm.y;
+                  r.z = myParticle.position.z - TARGET_NODE.cm.z;
+
+                  rsq = r.x*r.x + r.y*r.y + r.z*r.z;
+                  twoh = TARGET_NODE.soft + myParticle.soft;
+                  if (rsq != 0) {
+                    cudatype dir = rsqrt(rsq);
+                    const CudaMultipoleMoments &m = moments[targetIndex];
+                    if (rsq < twoh*twoh) {
+                      const cudatype u2 = m.radius*m.radius;
+                      const cudatype t3 = m.trace/cudatype(3.0);
+                      const cudatype qxx = u2*m.xx + t3;
+                      const cudatype qyy = u2*m.yy + t3;
+                      const cudatype qzz = -u2*(m.xx + m.yy) + t3;
+                      const cudatype qxy = u2*m.xy;
+                      const cudatype qxz = u2*m.xz;
+                      const cudatype qyz = u2*m.yz;
+                      const cudatype tr = cudatype(0.5)*m.trace;
+                      cudatype a, b, c, d;
+                      CUDA_SPLINEQ(dir, rsq, twoh, a, b, c, d);
+                      cudatype qirx = qxx*r.x + qxy*r.y + qxz*r.z;
+                      cudatype qiry = qxy*r.x + qyy*r.y + qyz*r.z;
+                      cudatype qirz = qxz*r.x + qyz*r.y + qzz*r.z;
+                      cudatype qir = cudatype(0.5)*(qirx*r.x + qiry*r.y + qirz*r.z);
+                      cudatype qir3 = b*m.totalMass + d*qir - c*tr;
+                      pot -= m.totalMass*a + c*qir - b*tr;
+                      acc.x -= qir3*r.x - c*qirx;
+                      acc.y -= qir3*r.y - c*qiry;
+                      acc.z -= qir3*r.z - c*qirz;
+                      idt2 = fmax(idt2, (myParticle.mass + m.totalMass)*b);
+                    } else {
+                      CUDA_momEvalFmomrcm(&m, &r, dir, &acc, &pot);
+                      idt2 = fmax(idt2, (myParticle.mass + m.totalMass)*dir*dir*dir);
+                    }
+                  }
+                } else
+#endif
                 if (CUDA_openSoftening(TARGET_NODE, myNode)) {
                   r.x = TARGET_NODE.cm.x - myParticle.position.x;
                   r.y = TARGET_NODE.cm.y - myParticle.position.y;
@@ -1346,7 +1418,7 @@ extern unsigned int timerHandle;
 /// @param numParts Number of particles to do the calculation for
 /// @param stream The CUDA stream to launch the calculation on
 /// @param cb Callback function after the kernel finishes
-void DataManagerEwald(void *d_localParts, void *d_localVars, void *_ewt, void *_cachedData, int numParts, cudaStream_t stream, void *cb) {
+void DataManagerEwald(void *d_localParts, void *d_localVars, void *d_activeList, void *_ewt, void *_cachedData, int numParts, cudaStream_t stream, void *cb) {
   // The following rounds up.
   int numBlocks = (numParts + (THREADS_PER_BLOCK - 1)) / THREADS_PER_BLOCK;
 
@@ -1363,8 +1435,10 @@ void DataManagerEwald(void *d_localParts, void *d_localVars, void *_ewt, void *_
   cudaMemcpyToSymbolAsync(cachedData, _cachedData, sizeof(EwaldReadOnlyData), 0, cudaMemcpyHostToDevice, stream);
 
 #ifndef CUDA_NO_KERNELS
-  EwaldKernel<<<numBlocks, THREADS_PER_BLOCK, 0, stream>>>((CompactPartData *)d_localParts,
+  if (numBlocks > 0)
+    EwaldKernel<<<numBlocks, THREADS_PER_BLOCK, 0, stream>>>((CompactPartData *)d_localParts,
                                           (VariablePartData *)d_localVars,
+                                          (const int *)d_activeList,
                                           numParts);
 #endif
   HAPI_TRACE_END(CUDA_EWALD);
@@ -1372,8 +1446,9 @@ void DataManagerEwald(void *d_localParts, void *d_localVars, void *_ewt, void *_
   hapiAddCallback(stream, cb);
 }
 
-__global__ void EwaldKernel(CompactPartData *particleCores, 
-                               VariablePartData *particleVars, 
+__global__ void EwaldKernel(CompactPartData *particleCores,
+                               VariablePartData *particleVars,
+                               const int *activeList, // NULL: all particles
                                int nParts) {
   /////////////////////////////////////
   ////////////// Ewald TOP ////////////
@@ -1381,6 +1456,7 @@ __global__ void EwaldKernel(CompactPartData *particleCores,
   int id;
   id = blockIdx.x * THREADS_PER_BLOCK + threadIdx.x;
   if(id >= nParts) return;
+  if(activeList) id = activeList[id];
 
   CompactPartData *p;
 

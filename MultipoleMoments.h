@@ -18,73 +18,9 @@
 #include "moments.h"
 #endif
 
-#include "SSEdefs.h"
+#include "cosmoType.h"
 
-#if CMK_SSE && defined(HEXADECAPOLE) 
-/*
- ** This is a new fast version of QEVAL which evaluates
- ** the interaction due to the reduced moment 'm'.
- ** This version is nearly two times as fast as a naive
- ** implementation.
- **
- ** OpCount = (*,+) = (103,72) = 175 - 8 = 167
- */
-inline 
-void momEvalMomr(MOMR *m,SSEcosmoType dir0,SSEcosmoType x,SSEcosmoType y,
-		 SSEcosmoType z,SSEcosmoType *fPot,SSEcosmoType *ax,
-		 SSEcosmoType *ay,SSEcosmoType *az)
-{
-	const SSEcosmoType onethird = 1.0/3.0;
-	SSEcosmoType xx,xy,xz,yy,yz,zz;
-	SSEcosmoType xxx,xxy,xxz,xyy,yyy,yyz,xyz;
-	SSEcosmoType tx,ty,tz,dir2,g2,g3,g4;
-	SSEcosmoType dir;
-
-	dir = -dir0;
-	dir2 = dir*dir;
-	g2 = 3.0*dir*dir2*dir2;
-	g3 = -5.0*g2*dir2;
-	g4 = -7.0*g3*dir2;
-	/*
-	 ** Calculate the funky distance terms.
-	 */
-	xx = 0.5*x*x;
-	xy = x*y;
-	xz = x*z;
-	yy = 0.5*y*y;
-	yz = y*z;
-	zz = 0.5*z*z;
-	xxx = x*(onethird*xx - zz);
-	xxz = z*(xx - onethird*zz);
-	yyy = y*(onethird*yy - zz);
-	yyz = z*(yy - onethird*zz);
-	xx -= zz;
-	yy -= zz;
-	xxy = y*xx;
-	xyy = x*yy;
-	xyz = xy*z;
-	/*
-	 ** Now calculate the interaction up to Hexadecapole order.
-	 */
-	tx = g4*(m->xxxx*xxx + m->xyyy*yyy + m->xxxy*xxy + m->xxxz*xxz + m->xxyy*xyy + m->xxyz*xyz + m->xyyz*yyz);
-	ty = g4*(m->xyyy*xyy + m->xxxy*xxx + m->yyyy*yyy + m->yyyz*yyz + m->xxyy*xxy + m->xxyz*xxz + m->xyyz*xyz);
-	tz = g4*(-m->xxxx*xxz - (m->xyyy + m->xxxy)*xyz - m->yyyy*yyz + m->xxxz*xxx + m->yyyz*yyy - m->xxyy*(xxz + yyz) + m->xxyz*xxy + m->xyyz*xyy);
-	g4 = 0.25*(tx*x + ty*y + tz*z);
-	xxx = g3*(m->xxx*xx + m->xyy*yy + m->xxy*xy + m->xxz*xz + m->xyz*yz);
-	xxy = g3*(m->xyy*xy + m->xxy*xx + m->yyy*yy + m->yyz*yz + m->xyz*xz);
-	xxz = g3*(-(m->xxx + m->xyy)*xz - (m->xxy + m->yyy)*yz + m->xxz*xx + m->yyz*yy + m->xyz*xy);
-	g3 = onethird*(xxx*x + xxy*y + xxz*z);
-	xx = g2*(m->xx*x + m->xy*y + m->xz*z);
-	xy = g2*(m->yy*y + m->xy*x + m->yz*z);
-	xz = g2*(-(m->xx + m->yy)*z + m->xz*x + m->yz*y);
-	g2 = 0.5*(xx*x + xy*y + xz*z);
-	dir *= m->m;
-	dir2 *= -(dir + 5.0*g2 + 7.0*g3 + 9.0*g4);
-	*fPot += dir + g2 + g3 + g4;
-	*ax += xx + xxx + tx + x*dir2;
-	*ay += xy + xxy + ty + y*dir2;
-	*az += xz + xxz + tz + z*dir2;
-	}
+#ifdef HEXADECAPOLE
 /*
  ** This is a new fast version of QEVAL which evaluates
  ** the interaction due to the reduced moment 'm'.
@@ -98,15 +34,17 @@ void momEvalMomr(MOMR *m,SSEcosmoType dir0,SSEcosmoType x,SSEcosmoType y,
  ** OpCount = (*,+) = (106,72) = 178 - 8 = 170
  **
  */
-inline
-void momEvalFmomrcm(FMOMR *m,SSEcosmoType u,SSEcosmoType dir,SSEcosmoType x,
-		    SSEcosmoType y,SSEcosmoType z,
-		    SSEcosmoType *fPot,SSEcosmoType *ax,SSEcosmoType *ay,
-		    SSEcosmoType *az,SSEcosmoType *magai) {
-    const SSEcosmoType onethird = 1.0f/3.0f;
-    SSEcosmoType xx,xy,xz,yy,yz,zz;
-    SSEcosmoType xxx,xxy,xxz,xyy,yyy,yyz,xyz;
-    SSEcosmoType tx,ty,tz,g0,g2,g3,g4;
+///
+/// Template on T = SimdCosmo (gravity.h) or cosmoType; the scalar C
+/// version in moments.c does the same arithmetic.
+template <class T>
+inline void __attribute__(( always_inline ))
+momEvalFmomrcm(FMOMR *m,T u,T dir,T x,T y,T z,
+		    T *fPot,T *ax,T *ay,T *az,T *magai) {
+    const T onethird = 1.0f/3.0f;
+    T xx,xy,xz,yy,yz,zz;
+    T xxx,xxy,xxz,xyy,yyy,yyz,xyz;
+    T tx,ty,tz,g0,g2,g3,g4;
 
     u *= dir;
     g0 = dir;
@@ -119,12 +57,12 @@ void momEvalFmomrcm(FMOMR *m,SSEcosmoType u,SSEcosmoType dir,SSEcosmoType x,
     x *= dir;
     y *= dir;
     z *= dir;
-    xx = 0.5*x*x;
+    xx = COSMO_CONST(0.5)*x*x;
     xy = x*y;
     xz = x*z;
-    yy = 0.5*y*y;
+    yy = COSMO_CONST(0.5)*y*y;
     yz = y*z;
-    zz = 0.5*z*z;
+    zz = COSMO_CONST(0.5)*z*z;
     xxx = x*(onethird*xx - zz);
     xxz = z*(xx - onethird*zz);
     yyy = y*(onethird*yy - zz);
@@ -140,7 +78,7 @@ void momEvalFmomrcm(FMOMR *m,SSEcosmoType u,SSEcosmoType dir,SSEcosmoType x,
     tx = g4*(m->xxxx*xxx + m->xyyy*yyy + m->xxxy*xxy + m->xxxz*xxz + m->xxyy*xyy + m->xxyz*xyz + m->xyyz*yyz);
     ty = g4*(m->xyyy*xyy + m->xxxy*xxx + m->yyyy*yyy + m->yyyz*yyz + m->xxyy*xxy + m->xxyz*xxz + m->xyyz*xyz);
     tz = g4*(-m->xxxx*xxz - (m->xyyy + m->xxxy)*xyz - m->yyyy*yyz + m->xxxz*xxx + m->yyyz*yyy - m->xxyy*(xxz + yyz) + m->xxyz*xxy + m->xyyz*xyy);
-    g4 = 0.25*(tx*x + ty*y + tz*z);
+    g4 = COSMO_CONST(0.25)*(tx*x + ty*y + tz*z);
     xxx = g3*(m->xxx*xx + m->xyy*yy + m->xxy*xy + m->xxz*xz + m->xyz*yz);
     xxy = g3*(m->xyy*xy + m->xxy*xx + m->yyy*yy + m->yyz*yz + m->xyz*xz);
     xxz = g3*(-(m->xxx + m->xyy)*xz - (m->xxy + m->yyy)*yz + m->xxz*xx + m->yyz*yy + m->xyz*xy);
@@ -148,7 +86,7 @@ void momEvalFmomrcm(FMOMR *m,SSEcosmoType u,SSEcosmoType dir,SSEcosmoType x,
     xx = g2*(m->xx*x + m->xy*y + m->xz*z);
     xy = g2*(m->yy*y + m->xy*x + m->yz*z);
     xz = g2*(-(m->xx + m->yy)*z + m->xz*x + m->yz*y);
-    g2 = 0.5*(xx*x + xy*y + xz*z);
+    g2 = COSMO_CONST(0.5)*(xx*x + xy*y + xz*z);
     g0 *= m->m;
     *fPot += -(g0 + g2 + g3 + g4);
     g0 += 5*g2 + 7*g3 + 9*g4;
@@ -181,6 +119,12 @@ public:
 
 #ifdef HEXADECAPOLE
 	FMOMR mom;
+	/// Sum of m |x - cm|^2: the trace of the second moments, which the
+	/// traceless mom does not keep.  The softened quadrupole needs it.
+	cosmoType trace;
+	/// Smallest and largest particle softening in the expansion: one
+	/// softened kernel stands for the whole node only if they agree.
+	cosmoType softMin, softMax;
 #else						\
 	//Tensor for higher order moments goes here
 	double xx, xy, xz, yy, yz, zz;
@@ -198,6 +142,8 @@ public:
 		//clear higher order components here
 #ifdef HEXADECAPOLE
 		momClearFmomr(&mom);
+		trace = 0;
+		softMin = softMax = 0;
 #else
 		xx = xy = xz = yy = yz = zz = 0;
 #endif
@@ -251,6 +197,10 @@ public:
 		dr = m.cm - cm;
 		momShiftFmomr(&mom2, m.radius, dr.x, dr.y, dr.z);
 		momScaledAddFmomr(&mom, radius, &mom2, m.radius);
+		trace += m1*(cm1 - cm).lengthSquared() + m.trace
+		    + m.totalMass*dr.lengthSquared();
+		if(m.softMin < softMin) softMin = m.softMin;
+		if(m.softMax > softMax) softMax = m.softMax;
 #else
 		//add higher order components here
 		Vector3D<double> dr = cm1 - cm;
@@ -327,6 +277,9 @@ public:
 		FMOMR momPart;
 		momMakeFmomr(&momPart, p.mass, radius, dr.x, dr.y, dr.z);
 		momAddFmomr(&mom, &momPart);
+		trace += m1*(cm1 - cm).lengthSquared() + p.mass*dr.lengthSquared();
+		if(m1 == 0.0 || p.soft < softMin) softMin = p.soft;
+		if(m1 == 0.0 || p.soft > softMax) softMax = p.soft;
 #else
 		//add higher order components here
 		Vector3D<double> dr = cm1 - cm;
@@ -350,6 +303,37 @@ public:
 		
 		return *this;
 	}
+
+#if defined(HEXADECAPOLE) && !defined(COOLING_MOLECULARH)
+	/// Add the particles p[0, n): the masses, the centre of mass and the
+	/// softenings as += does them one particle after the other, then the
+	/// moments directly about the final centre of mass, instead of
+	/// shifting them to the new centre at every particle.  The moments
+	/// agree with those of += to round-off.
+	template <typename ParticleType>
+	void addParticles(const ParticleType *p, int n) {
+	    for(int i = 0; i < n; ++i) {
+		cosmoType m1 = totalMass;
+		totalMass += p[i].mass;
+		if(totalMass == 0.0) {
+		    soft = 0.5*(soft + p[i].soft);
+		    cm = 0.5*(cm + p[i].position);
+		    continue;
+		    }
+		soft = (m1*soft + p[i].mass*p[i].soft)/totalMass;
+		cm = (m1*cm + p[i].mass * p[i].position)/totalMass;
+		if(m1 == 0.0 || p[i].soft < softMin) softMin = p[i].soft;
+		if(m1 == 0.0 || p[i].soft > softMax) softMax = p[i].soft;
+		}
+	    for(int i = 0; i < n; ++i) {
+		Vector3D<cosmoType> dr = p[i].position - cm;
+		FMOMR momPart;
+		momMakeFmomr(&momPart, p[i].mass, radius, dr.x, dr.y, dr.z);
+		momAddFmomr(&mom, &momPart);
+		trace += p[i].mass*dr.lengthSquared();
+		}
+	    }
+#endif
 	
 	/// Subtract an expansion from this larger one, yielding the leftover
 	MultipoleMoments operator-(const MultipoleMoments& m) {
@@ -372,6 +356,11 @@ public:
 		dr = m.cm - newMoments.cm;
 		momShiftFmomr(&mom2, m.radius, dr.x, dr.y, dr.z);
 		momScaledSubFmomr(&newMoments.mom, radius, &mom2, m.radius);
+		newMoments.trace = trace
+		    + totalMass*(cm - newMoments.cm).lengthSquared()
+		    - m.trace - m.totalMass*dr.lengthSquared();
+		newMoments.softMin = softMin;	// a range can not be subtracted:
+		newMoments.softMax = softMax;	// keep the (wider) old one
 #else
 		//subtract off higher order components here
 		Vector3D<double> dr = cm - newMoments.cm;
@@ -401,6 +390,8 @@ public:
 		//clear higher order components here
 #ifdef HEXADECAPOLE
 		momClearFmomr(&mom);
+		trace = 0;
+		softMin = softMax = 0;
 #else
 		xx = xy = xz = yy = yz = zz = 0;
 #endif
@@ -442,6 +433,9 @@ inline void operator|(PUP::er& p, MultipoleMoments& m) {
 #endif /*COOLING_MOLECULARH*/
 #ifdef HEXADECAPOLE
 	p((char *) &m.mom, sizeof(m.mom)); /* PUPs as bytes */
+	p | m.trace;
+	p | m.softMin;
+	p | m.softMax;
 #else
 	p | m.xx;
 	p | m.xy;

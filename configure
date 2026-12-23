@@ -623,6 +623,7 @@ ac_includes_default="\
 #endif"
 
 ac_subst_vars='LTLIBOBJS
+FLAG_GPUCOOLING
 CUDA_LIBS
 CUDA_DIR
 CUDA_LEVEL
@@ -633,16 +634,36 @@ LIBOBJS
 FLAG_SANITIZER
 PROJECTIONS
 DEFAULT_LB
+FLAG_FDM_DEBUG
+FLAG_FDM
 FLAG_SIDMINTERACT
 FLAG_JEANSSOFTONLY
 FLAG_GDFORCE
 FLAG_VSIGVISC
 FLAG_CULLENALPHA
 FLAG_SHIELDSF
+FLAG_HYPCOND
+FLAG_DENSITYU
 FLAG_SUPERBUBBLE
 FLAG_DIFFHARMONIC
 FLAG_FEEDBACKDIFFLIMIT
 FLAG_DIFFUSION
+FLAG_TURBDRIVING
+FLAG_MHD_BVAR
+FLAG_MHD
+FLAG_SPIN
+FLAG_CHECKQUALITY
+FLAG_DRIFTDENSITY
+FLAG_CORRPARTITION_ENTROPY_CLEANING
+FLAG_ENERGYDEBUG
+FLAG_CORRPARTITION_AV
+FLAG_CORRPARTITION
+FLAG_ISPH
+FLAG_RECONSTRUCTION
+FLAG_PHYSVISC
+FLAG_PUSHGRAVITY
+FLAG_ISOR
+FLAG_BAROTROPIC
 FLAG_DAMPING
 FLAG_STOCH
 FLAG_COOLING
@@ -660,7 +681,6 @@ FLAG_COLLISION
 FLAG_CHANGESOFT
 HEXADECAPOLE
 FLAG_FLOAT
-FLAG_ARCH
 flag_avx_deprecated
 flag_sse_deprecated
 OPT_DEBUG
@@ -752,15 +772,35 @@ enable_sph_kernel
 enable_cooling
 enable_stoch
 enable_damping
+enable_barotropic
+enable_isor
+enable_pushgravity
+enable_physvisc
+enable_reconstruction
+enable_isph
+enable_corrpartition
+enable_corrpartitionav
+enable_energydebug
+enable_corrpartitionentropycleaning
+enable_driftdensity
+enable_checkquality
+enable_spin
+enable_mhd
+enable_mhdbvar
+enable_turbdriving
 enable_diffusion
 enable_feedbacklimit
 enable_superbubble
+enable_densityu
+enable_hypcond
 enable_shieldsf
 enable_cullenalpha
 enable_vsigvisc
 enable_gdforce
 enable_jeanssoft
 enable_sidminter
+enable_fdm
+enable_fdmdebug
 enable_default_lb
 enable_projections
 enable_opts
@@ -769,6 +809,7 @@ with_cuda_level
 with_cuda
 enable_gpu_local_tree_walk
 with_cuda_sdk
+enable_gpucooling
 '
       ac_precious_vars='build_alias
 host_alias
@@ -1403,9 +1444,10 @@ Optional Features:
   --disable-option-checking  ignore unrecognized --enable/--with options
   --disable-FEATURE       do not include FEATURE (same as --enable-FEATURE=no)
   --enable-FEATURE[=ARG]  include FEATURE [ARG=yes]
-  --enable-sse2           DEPRECATED. Use --enable-arch=sse2
-  --enable-avx            DEPRECATED. Use --enable-arch=avx
-  --enable-arch           set compiler target architecture
+  --enable-sse2           DEPRECATED, ignored
+  --enable-avx            DEPRECATED, ignored
+  --enable-arch           DEPRECATED, ignored: the SIMD width follows the
+                          compiler target, e.g. CXXFLAGS=-march=native
   --enable-float          use single-precision gravity calculations
   --enable-hexadecapole   hexadecapole expansions in gravity
   --enable-changesoft     physical softening
@@ -1421,26 +1463,65 @@ Optional Features:
   --enable-splitgas       gas particle splitting
   --enable-wendland       DEPRECATED. Use --enable-sph-kernel=wendland
   --enable-m6kernel       DEPRECATED. Use --enable-sph-kernel=m6
-  --enable-sph-kernel     SPH interpolation kernel (m4,m6,wendland)
+  --enable-sph-kernel     SPH interpolation kernel (optimized,m4,m6,wendland
+                          (C4),wendlandc2)
   --enable-cooling        gas cooling
                           (none,planet,cosmo,boley,metal,H2,grackle)
   --enable-stoch          Enable stochastic IMF (12,24)
   --enable-damping        velocity damping in glasses
+  --enable-barotropic     enable barotropic EOS for mhd collapse
+  --enable-isor           enable locally isothermal disk EOS (cs = dDiskHr
+                          R^-dDiskq)
+  --enable-pushgravity    enable push gravity
+  --enable-physvisc       physical viscosity (no, yes, alpha), default no
+  --enable-reconstruction enable reconstruction of velocities,internal energy,
+                          magnetic field for dissipation
+  --enable-isph           enable linear exact gradient correction
+  --enable-corrpartition  enable volume partition correction
+  --disable-corrpartitionav
+                          build --enable-corrpartition without the AV and
+                          resistivity switch (default: with it; -valpha turns
+                          it off at run time)
+  --enable-energydebug    debug: sum the magnetic and psi energy the
+                          divergence cleaning (static projection, psi damping)
+                          and the flux correction change in an [EDebug] column
+                          of the .log
+  --enable-corrpartitionentropycleaning
+                          enable volume partition entropy cleaning
+  --enable-driftdensity   drift gas densities with the continuity equation
+                          between density passes; star formation uses them
+                          instead of its own density pass; default yes,
+                          --disable-driftdensity restores the star formation
+                          density pass
+  --enable-checkquality   enable volume partition checking and zeroth order
+                          error checking
+  --enable-spin           enable SPIN
+  --enable-mhd            enable MHD
+  --enable-mhdbvar        MHD evolved variable (b, sqrtrho, rho), default
+                          sqrtrho
+  --enable-turbdriving    OU turbulence driving
   --enable-diffusion      thermal and metal diffusion
   --enable-feedbacklimit  limit diffusion of feedback energy
   --enable-superbubble    superbubble feedback
+  --enable-densityu       superbubble: cool at the energy-weighted (neighbour
+                          u) density where it is lower (gasoline's DENSITYU)
+  --enable-hypcond        hyperbolic thermal conduction (needs superbubble)
   --enable-shieldsf       Dust self-shielding star formation
   --enable-cullenalpha    Cullen Dehnen artificial viscosity
   --enable-vsigvisc       alternative Monahan artificial viscosity
   --enable-gdforce        Geometric Density forces
   --enable-jeanssoft      gravitational softening jeans floor
   --enable-sidminter      SIDM interactions
+  --enable-fdm            fuzzy dark matter quantum pressure
+  --enable-fdmdebug       FDM test outputs (.aqp)
   --enable-default-lb     default load balancer
   --enable-projections    Charm++ projections
   --enable-opts           DEPRECATED - Do not use
   --enable-sanitizer      LLVM sanitizers
   --enable-gpu-local-tree-walk
                           Do local tree walk on GPU
+  --enable-gpucooling     integrate metal, H2 or cosmo cooling on the GPU
+                          (needs --with-cuda)
 
 Optional Packages:
   --with-PACKAGE[=ARG]    use PACKAGE [ARG=yes]
@@ -2457,7 +2538,9 @@ fi
 
 test "$HAVE_GIT" == "no" && as_fn_error $? "git not found" "$LINENO" 5
 
-MINIMUM_CHARM_VERSION=60800
+# 7.0.1: the domain decomposition particle exchange uses the zero-copy
+# post API (CkMatchBuffer/CkPostBuffer).
+MINIMUM_CHARM_VERSION=70001
 if test $($CHARMC -V | awk '{print $3}') -lt $MINIMUM_CHARM_VERSION; then
 	as_fn_error $? "At least Charm++ $MINIMUM_CHARM_VERSION is required" "$LINENO" 5
 fi
@@ -4216,10 +4299,10 @@ $as_echo "$ac_cv_path_GREP" >&6; }
 
 
 
-# Require C++11
+# Require C++17
 
-	{ $as_echo "$as_me:${as_lineno-$LINENO}: checking whether $CXX supports -std=c++11" >&5
-$as_echo_n "checking whether $CXX supports -std=c++11... " >&6; }
+	{ $as_echo "$as_me:${as_lineno-$LINENO}: checking whether $CXX supports -std=c++17" >&5
+$as_echo_n "checking whether $CXX supports -std=c++17... " >&6; }
 	ac_ext=cpp
 ac_cpp='$CXXCPP $CPPFLAGS'
 ac_compile='$CXX -c $CXXFLAGS $CPPFLAGS conftest.$ac_ext >&5'
@@ -4227,7 +4310,7 @@ ac_link='$CXX -o conftest$ac_exeext $CXXFLAGS $CPPFLAGS $LDFLAGS conftest.$ac_ex
 ac_compiler_gnu=$ac_cv_cxx_compiler_gnu
 
 	ac_saved_cxxflags="$CXXFLAGS"
-	CXXFLAGS="-Werror -std=c++11"
+	CXXFLAGS="-Werror -std=c++17"
 	cat confdefs.h - <<_ACEOF >conftest.$ac_ext
 /* end confdefs.h.  */
 
@@ -4243,7 +4326,7 @@ if ac_fn_cxx_try_compile "$LINENO"; then :
   { $as_echo "$as_me:${as_lineno-$LINENO}: result: yes" >&5
 $as_echo "yes" >&6; }
 else
-  as_fn_error $? "ChaNGa requires full C++11 support" "$LINENO" 5
+  as_fn_error $? "ChaNGa requires full C++17 support" "$LINENO" 5
 
 fi
 rm -f core conftest.err conftest.$ac_objext conftest.$ac_ext
@@ -4386,8 +4469,9 @@ fi
 # @summary Wrapper around AC_ARG_ENABLE that does extra checking and automatic exporting
 
 
-# Select target CPU architecture (this determines SIMD type)
 # --- Deprecated flags ---
+# The SIMD width (SimdUtils.h) follows the compiler target, e.g.
+# CXXFLAGS=-march=native; these options are accepted and ignored.
 	# Check whether --enable-sse2 was given.
 if test "${enable_sse2+set}" = set; then :
   enableval=$enable_sse2; case "$enableval" in
@@ -4414,7 +4498,6 @@ fi
 	if test x$val = xyes; then flag_avx_deprecated=avx; else flag_avx_deprecated=""; fi
 
 
-# -----------------------
 # Check whether --enable-arch was given.
 if test "${enable_arch+set}" = set; then :
   enableval=$enable_arch; arch=$enableval
@@ -4422,16 +4505,11 @@ else
   arch=none
 fi
 
-# --enable-arch overrules when one of the deprecated flags is also given
-if test x$arch = xnone -a x$flag_sse_deprecated != x; then arch=$flag_sse_deprecated; fi
-if test x$arch = xnone -a x$flag_avx_deprecated != x; then arch=$flag_avx_deprecated; fi
-case $arch in
-	no|none ) FLAG_ARCH="" ;;
- 	sse2    ) FLAG_ARCH=-DCMK_USE_SSE2 ;;
-	avx     ) FLAG_ARCH=-DCMK_USE_AVX ;;
-	*       ) as_fn_error $? "\"invalid argument for '--enable-arch': $arch\"" "$LINENO" 5;;
-esac
-
+if test x$arch != xnone -o x$flag_sse_deprecated != x -o x$flag_avx_deprecated != x; then
+	{ $as_echo "$as_me:${as_lineno-$LINENO}: WARNING: --enable-arch, --enable-sse2 and --enable-avx are ignored: the SIMD width follows the compiler target, e.g. CXXFLAGS=-march=native" >&5
+$as_echo "$as_me: WARNING: --enable-arch, --enable-sse2 and --enable-avx are ignored: the SIMD width follows the compiler target, e.g. CXXFLAGS=-march=native" >&2;}
+fi
+# -----------------------
 
 # -----------------------------------------------------------------------------
 # ---- Gravity Options --------------------------------------------------------
@@ -4658,9 +4736,11 @@ fi
 if test x$sph_kernel = xsph_none -a x$flag_sph_m6kernel_deprecated != x; then sph_kernel=$flag_sph_m6kernel_deprecated; fi
 if test x$sph_kernel = xsph_none -a x$flag_sph_wendland_deprecated != x; then sph_kernel=$flag_sph_wendland_deprecated; fi
 case $sph_kernel in
-	sph_none|"m4") FLAG_SPH_KERNEL="-DM4KERNEL=1 -DWENDLAND=0 -DM6KERNEL=0";;
-	m6           ) FLAG_SPH_KERNEL="-DM4KERNEL=0 -DWENDLAND=0 -DM6KERNEL=1";;
-	wendland     ) FLAG_SPH_KERNEL="-DM4KERNEL=0 -DWENDLAND=1 -DM6KERNEL=0";;
+        sph_none|"optimized") FLAG_SPH_KERNEL="-DOPTIMIZEDKERNEL=1 -DM4KERNEL=0 -DWENDLAND=0 -DWENDLANDC2=0 -DM6KERNEL=0";;
+	m4	     ) FLAG_SPH_KERNEL="-DOPTIMIZEDKERNEL=0 -DM4KERNEL=1 -DWENDLAND=0 -DWENDLANDC2=0 -DM6KERNEL=0";;
+	m6           ) FLAG_SPH_KERNEL="-DOPTIMIZEDKERNEL=0 -DM4KERNEL=0 -DWENDLAND=0 -DWENDLANDC2=0 -DM6KERNEL=1";;
+	wendland     ) FLAG_SPH_KERNEL="-DOPTIMIZEDKERNEL=0 -DM4KERNEL=0 -DWENDLAND=1 -DWENDLANDC2=0 -DM6KERNEL=0";;
+	wendlandc2   ) FLAG_SPH_KERNEL="-DOPTIMIZEDKERNEL=0 -DM4KERNEL=0 -DWENDLAND=0 -DWENDLANDC2=1 -DM6KERNEL=0";;
 	*            ) as_fn_error $? "invalid argument for '--enable-sph-kernel': $sph_kernel" "$LINENO" 5;;
 esac
 
@@ -4848,6 +4928,257 @@ fi
 
 
 
+# BAROTROPICE
+	# Check whether --enable-barotropic was given.
+if test "${enable_barotropic+set}" = set; then :
+  enableval=$enable_barotropic; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-barotropic': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_BAROTROPIC=-DBAROTROPIC; else FLAG_BAROTROPIC=""; fi
+
+
+
+# ISOR
+	# Check whether --enable-isor was given.
+if test "${enable_isor+set}" = set; then :
+  enableval=$enable_isor; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-isor': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_ISOR=-DISOR; else FLAG_ISOR=""; fi
+
+
+
+# PUSH_GRAVITY
+	# Check whether --enable-pushgravity was given.
+if test "${enable_pushgravity+set}" = set; then :
+  enableval=$enable_pushgravity; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-pushgravity': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_PUSHGRAVITY=-DPUSH_GRAVITY; else FLAG_PUSHGRAVITY=""; fi
+
+
+
+# Physical (Navier-Stokes) viscosity: yes = constant kinematic viscosities
+# dPhysViscEta/dPhysViscXi, alpha = nu = dPhysViscEta c H around a GM = 1 point
+# mass at the origin
+# Check whether --enable-physvisc was given.
+if test "${enable_physvisc+set}" = set; then :
+  enableval=$enable_physvisc; physvisc=$enableval
+else
+  physvisc=no
+fi
+
+case $physvisc in
+	no	) FLAG_PHYSVISC="";;
+	yes	) FLAG_PHYSVISC="-DPHYSVISC";;
+	alpha	) FLAG_PHYSVISC="-DPHYSVISC -DPHYSALPHA";;
+	*	) as_fn_error $? "invalid argument for '--enable-physvisc': $physvisc" "$LINENO" 5;;
+esac
+
+
+# RECONSTRUCTION
+	# Check whether --enable-reconstruction was given.
+if test "${enable_reconstruction+set}" = set; then :
+  enableval=$enable_reconstruction; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-reconstruction': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_RECONSTRUCTION=-DRECONSTRUCTION; else FLAG_RECONSTRUCTION=""; fi
+
+
+
+# ISPH
+	# Check whether --enable-isph was given.
+if test "${enable_isph+set}" = set; then :
+  enableval=$enable_isph; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-isph': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=yes
+fi
+
+	if test x$val = xyes; then FLAG_ISPH=-DISPH; else FLAG_ISPH=""; fi
+
+
+
+# CORRPARTITION
+	# Check whether --enable-corrpartition was given.
+if test "${enable_corrpartition+set}" = set; then :
+  enableval=$enable_corrpartition; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-corrpartition': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_CORRPARTITION=-DCORRPARTITION; else FLAG_CORRPARTITION=""; fi
+
+
+
+# CORRPARTITION_AV: the AV and resistivity switch from the rate of change of
+# the partition, built with CORRPARTITION unless disabled (off at run time with
+# -valpha)
+# Check whether --enable-corrpartitionav was given.
+if test "${enable_corrpartitionav+set}" = set; then :
+  enableval=$enable_corrpartitionav; case "$enableval" in
+		  yes | no ) corrpartitionav=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-corrpartitionav': $enableval" "$LINENO" 5;;
+	 esac
+else
+  corrpartitionav=yes
+fi
+
+if test x$corrpartitionav = xyes && test -n "$FLAG_CORRPARTITION"; then
+	FLAG_CORRPARTITION_AV=-DCORRPARTITION_AV
+else
+	FLAG_CORRPARTITION_AV=""
+fi
+
+
+# MHD_ENERGYDEBUG: debug, the magnetic and psi energy that the divergence cleaning and the flux
+# correction change ([EDebug] in the .log; E + EDebug is conserved without other losses)
+	# Check whether --enable-energydebug was given.
+if test "${enable_energydebug+set}" = set; then :
+  enableval=$enable_energydebug; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-energydebug': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_ENERGYDEBUG=-DMHD_ENERGYDEBUG; else FLAG_ENERGYDEBUG=""; fi
+
+
+
+# CORRPARTITION_ENTROPY_CLEANING
+	# Check whether --enable-corrpartitionentropycleaning was given.
+if test "${enable_corrpartitionentropycleaning+set}" = set; then :
+  enableval=$enable_corrpartitionentropycleaning; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-corrpartitionentropycleaning': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_CORRPARTITION_ENTROPY_CLEANING=-DCORRPARTITION_ENTROPY_CLEANING; else FLAG_CORRPARTITION_ENTROPY_CLEANING=""; fi
+
+
+
+# DRIFTDENSITY
+	# Check whether --enable-driftdensity was given.
+if test "${enable_driftdensity+set}" = set; then :
+  enableval=$enable_driftdensity; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-driftdensity': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=yes
+fi
+
+	if test x$val = xyes; then FLAG_DRIFTDENSITY=-DDRIFTDENSITY; else FLAG_DRIFTDENSITY=""; fi
+
+
+
+
+# CHECKQUALITY
+	# Check whether --enable-checkquality was given.
+if test "${enable_checkquality+set}" = set; then :
+  enableval=$enable_checkquality; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-checkquality': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_CHECKQUALITY=-DCHECKQUALITY; else FLAG_CHECKQUALITY=""; fi
+
+
+
+# SPIN angular momentum conserving spin
+	# Check whether --enable-spin was given.
+if test "${enable_spin+set}" = set; then :
+  enableval=$enable_spin; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-spin': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_SPIN=-DSPIN; else FLAG_SPIN=""; fi
+
+
+
+# Ideal MHD
+	# Check whether --enable-mhd was given.
+if test "${enable_mhd+set}" = set; then :
+  enableval=$enable_mhd; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-mhd': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_MHD=-DMHD; else FLAG_MHD=""; fi
+
+
+
+# MHD evolved magnetic variable: B, B/sqrt(rho) (= the Alfven velocity), or B/rho
+# Check whether --enable-mhdbvar was given.
+if test "${enable_mhdbvar+set}" = set; then :
+  enableval=$enable_mhdbvar; mhdbvar=$enableval
+else
+  mhdbvar=sqrtrho
+fi
+
+case $mhdbvar in
+	b	) FLAG_MHD_BVAR="-DMHD_B_VAR=0";;
+	sqrtrho	) FLAG_MHD_BVAR="-DMHD_B_VAR=1";;
+	rho	) FLAG_MHD_BVAR="-DMHD_B_VAR=2";;
+	*	) as_fn_error $? "invalid argument for '--enable-mhdbvar': $mhdbvar" "$LINENO" 5;;
+esac
+
+
+# Ornstein-Uhlenbeck turbulence driving (Price & Federrath 2010)
+	# Check whether --enable-turbdriving was given.
+if test "${enable_turbdriving+set}" = set; then :
+  enableval=$enable_turbdriving; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-turbdriving': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_TURBDRIVING=-DOUTURBDRIVER; else FLAG_TURBDRIVING=""; fi
+
+
+
 # diffusion (thermal and metal)
 	# Check whether --enable-diffusion was given.
 if test "${enable_diffusion+set}" = set; then :
@@ -4897,11 +5228,44 @@ fi
 	if test x$val = xyes; then FLAG_SUPERBUBBLE=-DSUPERBUBBLE; else FLAG_SUPERBUBBLE=""; fi
 
 
+# DENSITYU: superbubble cooling at the energy-weighted density fDensityU where it is lower than the density (gasoline's -DDENSITYU)
+	# Check whether --enable-densityu was given.
+if test "${enable_densityu+set}" = set; then :
+  enableval=$enable_densityu; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-densityu': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_DENSITYU=-DDENSITYU; else FLAG_DENSITYU=""; fi
+
+
 if test "$FLAG_SUPERBUBBLE" = "-DSUPERBUBBLE" -a x"$FLAG_DIFFUSION" = x ; then
     as_fn_error $? "SUPERBUBBLE requires diffusion.  Enable it with --enable-diffusion" "$LINENO" 5;
 fi
 if test "$FLAG_SUPERBUBBLE" = "-DSUPERBUBBLE" -a "$FLAG_COOLING" = "-DCOOLING_NONE" ; then
     as_fn_error $? "SUPERBUBBLE requires cooling.  Enable it with --enable-cooling" "$LINENO" 5;
+fi
+
+# HYPCOND: the thermal conduction of SUPERBUBBLE as a relaxing heat flux
+# (hyperbolic, Cattaneo) instead of a diffusion
+	# Check whether --enable-hypcond was given.
+if test "${enable_hypcond+set}" = set; then :
+  enableval=$enable_hypcond; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-hypcond': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_HYPCOND=-DHYPCOND; else FLAG_HYPCOND=""; fi
+
+
+if test "$FLAG_HYPCOND" = "-DHYPCOND" -a x"$FLAG_SUPERBUBBLE" = x ; then
+    as_fn_error $? "HYPCOND requires SUPERBUBBLE.  Enable it with --enable-superbubble" "$LINENO" 5;
 fi
 
 # Dust self-shielding for column length calculation with molecular hydrogen
@@ -4953,7 +5317,7 @@ fi
 
 
 
-# Geometryic Density forces (Gasoline2 Wadsley+ 2007)
+# Geometric Density forces (Gasoline2 Wadsley+ 2017)
 	# Check whether --enable-gdforce was given.
 if test "${enable_gdforce+set}" = set; then :
   enableval=$enable_gdforce; case "$enableval" in
@@ -4998,6 +5362,35 @@ fi
 
 
 
+# Fuzzy dark matter: quantum pressure on dark particles
+	# Check whether --enable-fdm was given.
+if test "${enable_fdm+set}" = set; then :
+  enableval=$enable_fdm; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-fdm': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_FDM=-DFDM; else FLAG_FDM=""; fi
+
+
+# FDM test-only outputs (.aqp, the FDM acceleration), needed by the testsuite
+	# Check whether --enable-fdmdebug was given.
+if test "${enable_fdmdebug+set}" = set; then :
+  enableval=$enable_fdmdebug; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-fdmdebug': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_FDM_DEBUG=-DFDM_DEBUG; else FLAG_FDM_DEBUG=""; fi
+
+
+
 # -----------------------------------------------------------------------------
 # ---- Charm++ Options --------------------------------------------------------
 # -----------------------------------------------------------------------------
@@ -5013,7 +5406,7 @@ else
   val=yes
 fi
 
-	if test x$val = xyes; then DEFAULT_LB=MultistepLB_notopo; else DEFAULT_LB=""; fi
+	if test x$val = xyes; then DEFAULT_LB=MultistepLB_SFC_Dist; else DEFAULT_LB=""; fi
 
 
 
@@ -5761,6 +6154,29 @@ fi
 
 
 ##################### END CUDA #####################
+
+# GPU cooling: the cooling integration on the GPU (CUDACOOL)
+	# Check whether --enable-gpucooling was given.
+if test "${enable_gpucooling+set}" = set; then :
+  enableval=$enable_gpucooling; case "$enableval" in
+		  yes | no ) val=$enableval;;
+		  *) as_fn_error $? "invalid argument for '--enable-gpucooling': $enableval" "$LINENO" 5;;
+	 esac
+else
+  val=no
+fi
+
+	if test x$val = xyes; then FLAG_GPUCOOLING=-DCUDACOOL; else FLAG_GPUCOOLING=""; fi
+
+
+if test -n "$FLAG_GPUCOOLING"; then
+	if test x$ENABLE_CUDA != xyes; then
+		as_fn_error $? "--enable-gpucooling requires CUDA.  Enable it with --with-cuda" "$LINENO" 5
+	fi
+	if test "$FLAG_COOLING" != "-DCOOLING_METAL" -a "$FLAG_COOLING" != "-DCOOLING_MOLECULARH" -a "$FLAG_COOLING" != "-DCOOLING_COSMO"; then
+		as_fn_error $? "--enable-gpucooling requires metal, H2 or cosmo cooling.  Enable it with --enable-cooling=metal, H2 or cosmo" "$LINENO" 5
+	fi
+fi
 
 ac_config_files="$ac_config_files Makefile $STRUCT_DIR/Makefile"
 
@@ -7047,11 +7463,10 @@ echo "    "Charm path "      " $CHARM_PATH
 echo "    "Charm compiler"   " $CHARMC
 echo "    "C++ compiler"     " $CXX
 echo
-echo "    "Gravity Flags "   " $HEXADECAPOLE $FLAG_FLOAT $FLAG_CHANGESOFT $FLAG_DTADJUST $FLAG_TREE_BUILD $FLAG_SIDMINTERACT
-echo "    "SPH flags "       " $FLAG_SPH_KERNEL $FLAG_DAMPING $FLAG_COOLING $FLAG_DIFFUSION $FLAG_FEEDBACKDIFFLIMIT $FLAG_DIFFHARMONIC $FLAG_CULLENALPHA $FLAG_VSIGVISC $FLAG_GDFORCE $FLAG_JEANSSOFTONLY $FLAG_SUPERBUBBLE
+echo "    "Gravity Flags "   " $HEXADECAPOLE $FLAG_FLOAT $FLAG_CHANGESOFT $FLAG_DTADJUST $FLAG_TREE_BUILD $FLAG_SIDMINTERACT $FLAG_FDM $FLAG_FDM_DEBUG
+echo "    "SPH flags "       " $FLAG_SPH_KERNEL $FLAG_DAMPING $FLAG_COOLING $FLAG_DIFFUSION $FLAG_FEEDBACKDIFFLIMIT $FLAG_DIFFHARMONIC $FLAG_CULLENALPHA $FLAG_VSIGVISC $FLAG_GDFORCE $FLAG_JEANSSOFTONLY $FLAG_SUPERBUBBLE $FLAG_DENSITYU $FLAG_HYPCOND $FLAG_SPIN $FLAG_MHD $FLAG_MHD_BVAR $FLAG_TURBDRIVING $FLAG_RECONSTRUCTION $FLAG_PHYSVISC $FLAG_ISPH $FLAG_CORRPARTITION $FLAG_CORRPARTITION_AV $FLAG_ENERGYDEBUG $FLAG_CORRPARTITION_ENTROPY_CLEANING $FLAG_DRIFTDENSITY $FLAG_BAROTROPIC $FLAG_ISOR $FLAG_PUSHGRAVITY
 echo "    "Misc Flags "      " projections=$PROJECTIONS $FLAG_BIGKEYS smpcache=$smpcache sanitizer=$FLAG_SANITIZER collision=$FLAG_COLLISION $FLAG_STOCH
 echo "    "Load balancer "   " $DEFAULT_LB
-echo "    "CPU architecture" " $FLAG_ARCH
 
 if test x$ENABLE_CUDA = xyes; then
 	echo
@@ -7062,6 +7477,7 @@ if test x$ENABLE_CUDA = xyes; then
 	echo "    "Link libraries "   " $CUDA_LIBS
 	echo "    "Compute level "    " $CUDA_LEVEL
 	echo "    "Tree walk on GPU " " $FLAG_GPU_LOCAL_TREE_WALK
+	echo "    "Cooling on GPU "   " $FLAG_GPUCOOLING
 
 
 	if test ! x$FLAG_SANITIZER = xno; then

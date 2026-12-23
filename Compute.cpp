@@ -1,3 +1,4 @@
+#include <atomic>
 #include "ParallelGravity.h"
 #include "GenericTreeNode.h"
 //#include "codes.h"
@@ -428,6 +429,26 @@ int GravityCompute::doWork(GenericTreeNode *node, TreeWalk *tw,
   CkAssert(opt != NULL);
 
   int action = opt->action(open, node);
+  GravityParticle *targetParts = tp->getParticles();
+#ifdef PUSH_GRAVITY
+  // A pushed bucket indexes the received copies, not this piece's particles
+  if(getOptType() == PushGravity)
+    targetParts = ((GenericTreeNode *)computeEntity)->particlePointer
+                  - ((GenericTreeNode *)computeEntity)->firstParticle;
+  // A node shared with other processes that needs no opening: its global
+  // multipole is evaluated once, by the process of its first owner piece,
+  // instead of every sharer opening it down to its own nodes.
+  const std::vector<char> *localPiece = getOptType() == PushGravity ?
+    ((PushGravityOpt *)opt)->localPiece : NULL;
+  if(localPiece != NULL && !open && node->getType() == Boundary) {
+    int first, last;
+    tp->nodeOwnership(node->getKey(), first, last);
+    // first is a position in the decomposition's list of pieces, not a piece
+    const int firstPiece = first >= 0 ? tp->getResponsibleIndex(first, first) : -1;
+    action = (firstPiece >= 0 && firstPiece < (int)localPiece->size()
+              && (*localPiece)[firstPiece]) ? COMPUTE : DUMP;
+  }
+#endif
   if(action == KEEP){ // keep node
     return KEEP;
   }
@@ -440,7 +461,7 @@ int GravityCompute::doWork(GenericTreeNode *node, TreeWalk *tw,
 #endif
     int computed = nodeBucketForce(node,
                     (GenericTreeNode *)computeEntity,
-                    tp->getParticles(),
+                    targetParts,
                     tp->decodeOffset(reqID),
                     activeRung);
     
@@ -489,7 +510,7 @@ int GravityCompute::doWork(GenericTreeNode *node, TreeWalk *tw,
         computed += partBucketForce(
                                   &part[i-node->firstParticle],
                                   (GenericTreeNode *)computeEntity,
-                                  tp->getParticles(),
+                                  targetParts,
                                   offset,
                                   activeRung);
 
@@ -728,6 +749,14 @@ int ListCompute::doWork(GenericTreeNode *node, TreeWalk *tw, State *state, int c
   }
 
   int action = opt->action(fakeOpen, node);
+#ifdef GPU_LOCAL_TREE_WALK
+  // The GPU local walk leaves every NonLocalBucket to this walk (see
+  // gpuLocalTreeWalk()): compute the accepted ones here, where the CPU-only
+  // walks leave them to the local walk.
+  if(!bUseCpu && getOptType() == Remote && fakeOpen == 0
+     && node->getType() == NonLocalBucket)
+      action = COMPUTE;
+#endif
   if(action == KEEP){
     if(open == CONTAIN)
     {
@@ -819,6 +848,19 @@ int ListCompute::doWork(GenericTreeNode *node, TreeWalk *tw, State *state, int c
     return DUMP;
   }
   else if(action == KEEP_REMOTE_BUCKET){
+#ifdef GPU_LOCAL_TREE_WALK
+    // Open a NonLocalBucket for all the buckets below an internal target
+    // only when every one of them opens it (CONTAIN); on INTERSECT let the
+    // buckets decide: those that accept it get its moments (see above).
+    if(!bUseCpu && open == INTERSECT && node->getType() == NonLocalBucket
+       && ((GenericTreeNode *)computeEntity)->getType() != Bucket) {
+      OffsetNode on;
+      on.node = node;
+      on.offsetID = reqID;
+      undlist.push_back(on);
+      return KEEP;
+    }
+#endif
     didcomp = true;
   // fetch particles and compute.
 #if CHANGA_REFACTOR_DEBUG > 2
@@ -974,8 +1016,20 @@ void ListCompute::recvdParticles(ExternalGravityParticle *part,int num,int chunk
 /// @brief apply node opening criterion to this node.
 int ListCompute::openCriterion(TreePiece *ownerTP,
                           GenericTreeNode *node, int reqID, State *state){
+#ifdef GPU_LOCAL_TREE_WALK
+  // With the GPU local walk this is the remote walk, and its decisions on
+  // the sources the GPU also sees must hold for each bucket.
+  const bool bBucketWise = !bUseCpu;
+  // The GPU local walk opens every Boundary node (see gpuLocalTreeWalk()):
+  // open them here too, so this walk computes their non-local parts.
+  if(bBucketWise && node->getType() == Boundary)
+      return CONTAIN;
+#else
+  const bool bBucketWise = false;
+#endif
   return
-    openCriterionNode(node,(GenericTreeNode *)computeEntity, ownerTP->decodeOffset(reqID));
+    openCriterionNode(node,(GenericTreeNode *)computeEntity, ownerTP->decodeOffset(reqID),
+                      bBucketWise);
 }
 
 #if defined CHANGA_REFACTOR_PRINT_INTERACTIONS || defined CHANGA_REFACTOR_WALKCHECK_INTERLIST || defined CUDA
@@ -1304,10 +1358,10 @@ void ListCompute::fillLists(State *state_, TreePiece *tp, int chunk, int start,
   }// bucket
 }
 
-template<class type> int calcNodeForces(TreePiece *tp, int b, int activeRung,
+/// Forces of the nodes in clist on the active particles t of bucket b.
+template<class type> int calcNodeForces(TreePiece *tp, int b, GravTargets &t,
     CkVec<type>& clist) {
 
-  GravityParticle *particles = tp->getParticles();
   int computed = 0;
   for(unsigned int i = 0; i < clist.length(); i++){
 
@@ -1324,8 +1378,8 @@ template<class type> int calcNodeForces(TreePiece *tp, int b, int activeRung,
 #endif
     computed +=  nodeBucketForce(clist[i].node,
         tp->getBucket(b),
-        particles,
-        tp->decodeOffset(clist[i].offsetID), activeRung);
+        t,
+        tp->decodeOffset(clist[i].offsetID));
 #ifdef CHANGA_REFACTOR_PRINT_INTERACTIONS
     if(b == TEST_BUCKET && tp->getIndex() == TEST_TP){
       Vector3D<double> vec = tp->decodeOffset(clist[i].offsetID);
@@ -1336,10 +1390,10 @@ template<class type> int calcNodeForces(TreePiece *tp, int b, int activeRung,
   return computed;
 }
 
-template<class type> int calcParticleForces(TreePiece *tp, int b, int activeRung,
+/// Forces of the particles in clist on the active particles t of bucket b.
+template<class type> int calcParticleForces(TreePiece *tp, int b, GravTargets &t,
     CkVec<type>& clist) {
 
-  GravityParticle *particles = tp->getParticles();
   int computed = 0;
   // for each bunch of particles in list
   for(unsigned int i = 0; i < clist.length(); i++){
@@ -1353,10 +1407,7 @@ template<class type> int calcParticleForces(TreePiece *tp, int b, int activeRung
 
     // for each particle in a bunch
     for(int j = 0; j < cli.numParticles; j++){
-      computed +=  partBucketForce(&cli.particles[j],
-          tp->getBucket(b),
-          particles,
-          cli.offset, activeRung);
+      computed += t.n;
 
 #ifdef CHANGA_REFACTOR_PRINT_INTERACTIONS
       if(b == TEST_BUCKET && tp->getIndex() == TEST_TP){
@@ -1367,6 +1418,7 @@ template<class type> int calcParticleForces(TreePiece *tp, int b, int activeRung
 #endif
     }
   }
+  partListForce(clist, t);
   return computed;
 }
 
@@ -1408,12 +1460,14 @@ void ListCompute::stateReady(State *state_, TreePiece *tp, int chunk, int start,
   { // This block executes if we are doing gravity on the CPU
     for(int b = start; b < end; b++){
       if(tp->bucketList[b]->rungs >= activeRung){
+        GravTargets t;
+        t.load(tp->getParticles(), tp->getBucket(b), activeRung);
 
         for(int level = 0; level <= maxlevel; level++){
 
           CkVec<OffsetNode> &clist = state->clists[level];
           int computed;
-          computed = calcNodeForces(tp, b, activeRung, clist);
+          computed = calcNodeForces(tp, b, t, clist);
           if(getOptType() == Remote){
             tp->addToNodeInterRemote(chunk, computed);
           } else if(getOptType() == Local){
@@ -1423,7 +1477,7 @@ void ListCompute::stateReady(State *state_, TreePiece *tp, int chunk, int start,
           // remote particles
           if(hasRemoteLists){
             CkVec<RemotePartInfo> &rpilist = state->rplists[level];
-            computed = calcParticleForces(tp, b, activeRung, rpilist);
+            computed = calcParticleForces(tp, b, t, rpilist);
             if(getOptType() == Remote){// don't really have to perform this check
               tp->addToParticleInterRemote(chunk, computed);
             }
@@ -1432,10 +1486,11 @@ void ListCompute::stateReady(State *state_, TreePiece *tp, int chunk, int start,
           // local particles
           if(hasLocalLists){
             CkVec<LocalPartInfo> &lpilist = state->lplists[level];
-            computed = calcParticleForces(tp, b, activeRung, lpilist);
+            computed = calcParticleForces(tp, b, t, lpilist);
             tp->addToParticleInterLocal(computed);
           }
         }// level
+        t.store();
 
       }// active
     }// bucket
@@ -1504,6 +1559,12 @@ void ListCompute::stateReady(State *state_, TreePiece *tp, int chunk, int start,
 #endif
 	    // check whether it is already on the gpu
 	    int index = node->nodeArrayIndex;
+#ifdef GPU_LOCAL_TREE_WALK
+	    // A NonLocalBucket (computed by the remote walk, see doWork()) has
+	    // its index in the local moments: send a copy of its moments
+	    if(node->getType() == NonLocalBucket)
+	      index = -1;
+#endif
 
 #ifdef CHANGA_REFACTOR_PRINT_INTERACTIONS
 	    {
@@ -1519,15 +1580,8 @@ void ListCompute::stateReady(State *state_, TreePiece *tp, int chunk, int start,
 	    GenericTreeNode *bucketNode = tp->bucketList[b];
 	    if (openSoftening(node, bucketNode,
 			      tp->decodeOffset(clist[i].offsetID))) {
-
-	      ExternalGravityParticle tmpPart;
-	      MultipoleMoments &m = node->moments;
-	      tmpPart.mass = m.totalMass;
-	      tmpPart.soft = m.soft;
-	      tmpPart.position = m.cm;
-
-	      GravityParticle *particles = tp->getParticles();
-	      partBucketForce(&tmpPart, bucketNode, particles,
+	      // softened node, evaluated on the CPU
+	      nodeBucketForce(node, bucketNode, tp->getParticles(),
 			      tp->decodeOffset(clist[i].offsetID), activeRung);
 	      continue;
 	    }
@@ -1722,17 +1776,20 @@ void ListCompute::stateReadyPar(TreePiece *tp, int start, int end,
 
   for(int b = start; b < end; b++){
     if(tp->bucketList[b]->rungs >= activeRung){
-      calcNodeForces(tp, b, activeRung, clist);
+      GravTargets t;
+      t.load(tp->getParticles(), tp->getBucket(b), activeRung);
+      calcNodeForces(tp, b, t, clist);
 
       // remote particles
       if(hasRemoteLists){
-        calcParticleForces(tp, b, activeRung, rpilist);
+        calcParticleForces(tp, b, t, rpilist);
       }
 
       // local particles
       if(hasLocalLists){
-        calcParticleForces(tp, b, activeRung, lpilist);
+        calcParticleForces(tp, b, t, lpilist);
       }
+      t.store();
     }// active
   }// bucket
 #else
@@ -2130,7 +2187,7 @@ bool RemoteTreeBuilder::work(GenericTreeNode *node, int level){
 
     case Boundary:
       node->makeOctChildren(tp->myParticles,tp->myNumParticles,level,
-			    tp->pTreeNodes);
+			    tp->pTreeNodes, &tp->splitHints);
       // The boundingBox was used above to determine the spatially equal
       // split between the children.  Now reset it so it can be calculated
       // from the particle positions.
@@ -2197,14 +2254,21 @@ bool LocalTreeBuilder::work(GenericTreeNode *node, int level){
   else if(node->getType() == Internal &&
           (node->lastParticle - node->firstParticle < maxBucketSize || level >= NodeKeyBits-3)){
 
+       // A bucket at the deepest level may hold more than maxBucketSize
+       // particles.  It comes back at every tree build: reported once per
+       // process.
+       static std::atomic<bool> bTruncatedReported(false);
        if(level >= NodeKeyBits-3
-	  && node->lastParticle - node->firstParticle >= maxBucketSize)
+	  && node->lastParticle - node->firstParticle >= maxBucketSize
+	  && !bTruncatedReported.exchange(true))
            ckerr << "Truncated tree with "
-                 << node->lastParticle - node->firstParticle
-                 << " particle bucket" << endl;
+                 << node->lastParticle - node->firstParticle + 1
+                 << " particle bucket (reported once per process)" << endl;
        
       CkAssert(node->firstParticle != 0 && node->lastParticle != tp->myNumParticles+1);
       node->remoteIndex = tp->thisIndex;
+      if(tp->bDriftPending)
+        tp->driftPendingBucket(node->firstParticle, node->lastParticle);
       node->makeBucket(tp->myParticles);
       tp->bucketList.push_back(node);
       tp->numBuckets++;
@@ -2226,7 +2290,7 @@ bool LocalTreeBuilder::work(GenericTreeNode *node, int level){
   }
   else if(node->getType() == Internal){
     node->makeOctChildren(tp->myParticles,tp->myNumParticles,level,
-	                  tp->pTreeNodes);
+	                  tp->pTreeNodes, &tp->splitHints);
     // The boundingBox was used above to determine the spacially equal
     // split between the children.  Now reset it so it can be calculated
     // from the particle positions.

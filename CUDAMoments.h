@@ -46,7 +46,8 @@ CUDA_openCriterionNode(CUDATreeNode &node,
                     CUDABucketNode &myNode,
                     int localIndex,
                     cudatype theta,
-                    cudatype thetaMono);
+                    cudatype thetaMono,
+                    cudatype softQuadFrac);
 
 __device__ inline void __attribute__(( always_inline ))
 CUDA_SPLINEQ(cudatype invr, cudatype r2, cudatype twoh, cudatype& a,

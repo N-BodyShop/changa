@@ -61,7 +61,7 @@ void Main::doSIDM(double dTime,double dDelta, int activeRung) {
         double stime = CkWallTimer();
         if(verbosity > 0) CkPrintf("SIDM interactions ... ");
         SIDMSmoothParams pSIDM(TYPE_DARK, activeRung, param.csm, dTime,param.dSIDMSigma, param.dSIDMVariable,param.iSIDMSelect,param.dDelta );  
-        treeProxy.startSmooth(&pSIDM, 1, param.nSmooth, 0, CkCallbackResumeThread());         
+        treeProxy.startSmooth(prepareSmoothParams(&pSIDM), 1, param.nSmooth, 0, CkCallbackResumeThread());
         if(verbosity > 0) CkPrintf("took %g seconds\n", CkWallTimer() - stime);
         }
     }
@@ -143,7 +143,7 @@ void SIDMSmoothParams::fcnSmooth(GravityParticle *p, int nSmooth, pqSmoothNode *
             CkAbort("SIDM done with unknown cross section type (iSIDMSelect");
 
         //density in physical units? fNorm*KERNEL( r2 )*(p->mass)/(a*a*a)
-        probability=Sigma*dvcosmo*dDelta*fNorm*KERNEL( r2, nSmooth )*(q->mass)/(a*a*a*2.0);
+        probability=Sigma*dvcosmo*dDelta*fNorm*KERNEL(r2, kernel)*(q->mass)/(a*a*a*2.0);
     
         //if ( ran>0.999999) {
         //   CkPrintf("SIDM Diagnostics: %g \n",probability);
@@ -156,7 +156,7 @@ void SIDMSmoothParams::fcnSmooth(GravityParticle *p, int nSmooth, pqSmoothNode *
         if (probability > .1 && ran>0.99999) {
            CkPrintf("SIDM Warning! The probability is rather large: %g \n",probability);
            CkPrintf("iOrder: %ld, dDelta: %g,  dvcosmo: %g, Sigma: %g  \n",p->iOrder,dDelta,dvcosmo, Sigma);
-           CkPrintf("fnorm: %g, kern: %g, r2: %g, q->mass: %g, aaa: %g  \n",fNorm,KERNEL( r2, nSmooth ),r2,(q->mass),(a*a*a*2.0));
+           CkPrintf("fnorm: %g, kern: %g, r2: %g, q->mass: %g, aaa: %g  \n",fNorm,KERNEL(r2, kernel),r2,(q->mass),(a*a*a*2.0));
            }
 
         if (probability > ran) {

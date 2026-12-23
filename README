@@ -1,6 +1,45 @@
           ChaNGa - An adaptable N-body and gas dynamics code.
                   (Charm N-body GrAvity solver)
 
+ChaNGa_SPACE BRANCH, v1.0
+=========================
+
+This is the version of ChaNGa developed within the EuroHPC SPACE Centre of
+Excellence (https://space-coe.eu).  The ChaNGa work in SPACE was led by
+Robert Wissing (University of Oslo).
+
+It includes several of the new features of the master branch (consolidated
+GPU kernels, node-wide cache, SFC load balancer, Reconverse support) and
+modified versions of open pull requests:
+
+- GPU cooling (#185, Spencer Wallace and Tom Quinn)
+- Hyperbolic thermal conduction (#197, Nick Owens)
+- Particle exchange aggregated per process (#231, Laxmikant Kale)
+- Tree piece replication (#164, Tom Quinn, Harshitha Menon and Robert Wissing)
+- Push gravity for steps with few active particles (#234)
+
+New in this branch:
+
+- Portable SIMD kernels for gravity, Ewald and SPH on x86 and ARM
+- Load balancing and domain decomposition for deep multistep runs, with a
+  distributed SFC load balancer
+- Faster star formation, feedback and cooling
+- Updated hydrodynamics: optimised smoothing kernels, linear exact gradients,
+  spin, velocity reconstruction and improved volume partitioning
+- MHD, fuzzy dark matter and turbulence driving
+- Regression tests with AstroPond (https://github.com/robertwissing/astropond)
+
+Results of v1.0, compared with the version at the start of SPACE (August 2023):
+
+- 2.6 to 9.4 times faster on LUMI and 2.7 to 6.4 times faster on Deucalion
+  with all particles active, 5 to 22 times faster with multistepping on LUMI.
+- Strong scaling: 85% efficiency from 128 to 512 Deucalion nodes (24576 cores)
+  for a galaxy merger with 670M particles, and 84% from 32 to 256 LUMI nodes
+  (32768 cores) for a cosmological box with 2.15B particles.
+- Weak scaling: 83 to 97% efficiency on up to 512 Deucalion nodes.
+
+Funded by the EuroHPC Joint Undertaking, grant agreement No 101093441.
+
 For documentation, see the web site:
 https://github.com/N-BodyShop/changa/wiki/ChaNGa
 
@@ -97,11 +136,13 @@ Jillian Bellovary
 Joachim Stadel
 Lukasz Wesolowski
 Michael Robson
+Nick Owens
 Orion Lawlor
 Peng Wang
 Phil Miller
 Pritish Jetley
 Robel Geda
+Robert Wissing
 Rok Roskar
 Sayantan Chakravorty
 Sijing Shen

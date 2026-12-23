@@ -74,6 +74,7 @@ typedef struct _CudaRequest{
         /// is this a remote or local computation?
         bool remote;
 #ifdef GPU_LOCAL_TREE_WALK
+  int *d_activeList;  ///< active particle indices (NULL: all particles)
   int firstParticle;
   int lastParticle;
   int rootIdx;
@@ -100,6 +101,7 @@ void DataManagerTransferLocalTree(void *moments, size_t sMoments,
                                   void *compactParts, size_t sCompactParts,
                                   size_t sVarParts,
 				  void **d_localMoments, void **d_compactParts, void **d_varParts,
+                                  void *activeList, size_t sActiveList, void **d_activeList,
 				  cudaStream_t stream, int numParticles,
                                   void *callback);
 void DataManagerTransferRemoteChunk(void *moments, size_t sMoments,
@@ -115,7 +117,7 @@ void PEListNodeListDataTransferRemote(CudaRequest *data);
 void PEListNodeListDataTransferRemoteResume(CudaRequest *data);
 void PEListPartListDataTransferRemote(CudaRequest *data);
 void PEListPartListDataTransferRemoteResume(CudaRequest *data);
-void DataManagerEwald(void *d_localParts, void *d_localVars, void *_ewt, void *_cachedData, int numParts, cudaStream_t stream, void *cb);
+void DataManagerEwald(void *d_localParts, void *d_localVars, void *d_activeList, void *_ewt, void *_cachedData, int numParts, cudaStream_t stream, void *cb);
 
 void TransferParticleVarsBack(VariablePartData *hostBuffer, size_t size, void *d_varParts, cudaStream_t stream, void *cb);
 

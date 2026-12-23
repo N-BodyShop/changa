@@ -16,6 +16,7 @@
 #include "feedback.h"
 #include "smooth.h"
 #include "Sph.h"
+#include "CkLoopAPI.h"
 
 #define max(A,B) ((A) > (B) ? (A) : (B))
 ///
@@ -196,7 +197,7 @@ void Main::AGORAfeedbackPreCheck(double dTime, double dDelta, double dTimeToSF)
                          param.dConstGamma, param.dEtaCourant, dTimeToSF, param.feedback,
                          param.dMsolUnit, param.dErgPerGmUnit);
     double dfBall2OverSoft2 = 4.0*param.dhMinOverSoft*param.dhMinOverSoft;
-    treeProxy.startSmooth(&pAPC, 0, param.feedback->nSmoothFeedback,
+    treeProxy.startSmooth(prepareSmoothParams(&pAPC), 0, param.feedback->nSmoothFeedback,
               dfBall2OverSoft2, CkCallbackResumeThread());
     }
 
@@ -274,7 +275,7 @@ void Main::StellarFeedback(double dTime, double dDelta)
     double startTime = CkWallTimer();
 
     CkReductionMsg *msgFeedback;
-    treeProxy.Feedback(*(param.feedback), dTime, dDelta,
+    treeProxy.Feedback(*(param.feedback), dTime, dDelta, param.bFBCkLoop,
 		       CkCallbackResumeThread((void*&)msgFeedback));
     double *dFeedback = (double *)msgFeedback->getData();
     
@@ -290,8 +291,12 @@ void Main::StellarFeedback(double dTime, double dDelta)
 	}
       }
     delete msgFeedback;
-    CkReductionMsg *msgChk;
-    treeProxy.massMetalsEnergyCheck(1, CkCallbackResumeThread((void*&)msgChk));
+    // The conservation check costs two particle sweeps and two
+    // reductions per feedback step: run it only at verbosity > 1.
+    const bool bCheck = (verbosity > 1);
+    CkReductionMsg *msgChk = NULL;
+    if(bCheck)
+        treeProxy.massMetalsEnergyCheck(1, CkCallbackResumeThread((void*&)msgChk));
     double tFB = CkWallTimer() - startTime;
     // Overload tAdjust with FB stellar evolution
     timings[PHASE_FEEDBACK].tAdjust += tFB;
@@ -304,40 +309,47 @@ void Main::StellarFeedback(double dTime, double dDelta)
     DistStellarFeedbackSmoothParams pDSFB(TYPE_GAS, 0, param.csm, dTime, 
 					  param.dConstGamma, param.feedback);
     double dfBall2OverSoft2 = 4.0*param.dhMinOverSoft*param.dhMinOverSoft;
-    treeProxy.startSmooth(&pDSFB, 0, param.feedback->nSmoothFeedback,
+    treeProxy.startSmooth(prepareSmoothParams(&pDSFB), 0, param.feedback->nSmoothFeedback,
 			  dfBall2OverSoft2, CkCallbackResumeThread());
 
 #ifdef SPLITGAS
+    int nSplit = 0;
     if(param.feedback->dInitGasMass > 0)
     {
         CkReductionMsg *msgCounts;
         treeProxy.SplitGas(param.feedback->dInitGasMass, CkCallbackResumeThread((void*&)msgCounts));
         int *dCounts = (int *)msgCounts->getData();
+        nSplit = *dCounts;
         if(verbosity)
         CkPrintf("%d Gas Particles Split\n", *dCounts);
         delete msgCounts;
     }
 #endif
 #ifdef SUPERBUBBLE
-    CkPrintf("Promote cold shell to hot... \n");
-    double a = csmTime2Exp(param.csm,dTime);
-    PromoteToHotGasSmoothParams pPHG(TYPE_GAS, 0, param.dEvapCoeffCode*a, param.dEvapMinTemp,
-            param.dErgPerGmUnit, param.dGmPerCcUnit, param.stfm->dDeltaStarForm, dTime);
-    treeProxy.startSmooth(&pPHG, 1, param.nSmooth,
-              dfBall2OverSoft2, CkCallbackResumeThread());
-    ShareWithHotGasSmoothParams pSHG(TYPE_GAS, 0, param.dEvapMinTemp,
-            param.dErgPerGmUnit, param.dGmPerCcUnit); 
-    treeProxy.startReSmooth(&pSHG, CkCallbackResumeThread());
 #endif
     treeProxy.finishNodeCache(CkCallbackResumeThread());
 
 #ifdef SPLITGAS
-    addDelParticles();//Don't forget to run an addDelParticles after a split
+    // With star formation on, FormStars() just ended with
+    // addDelParticles(), and feedback adds, deletes or moves particles
+    // only by splitting gas.  Without a split another call would find the
+    // same particles at the same positions and give them the same keys
+    // and order.  Its other effect, clearing the rung bounds of the tree,
+    // comes with the re-sort into the domains that follows, which deletes
+    // the tree.
+    if(nSplit != 0 || !param.bStarForm)
+        addDelParticles();//Don't forget to run an addDelParticles after a split
+#endif
+#ifdef SUPERBUBBLE
+    markHotGas();
 #endif
     double tDFB = CkWallTimer() - startTime;
     timings[PHASE_FEEDBACK].tuDot += tDFB; // Overload tuDot for feedback.
-    CkPrintf("Stellar Feedback Calculated, Wallclock %f secs\n", tFB);
+    CkPrintf("Stellar Feedback Calculated, Wallclock %f secs (stellar evolution %f, distribution %f)\n",
+             tDFB, tFB, tDFB - tFB);
 
+    if(!bCheck)
+        return;
     CkReductionMsg *msgChk2;
     treeProxy.massMetalsEnergyCheck(0, CkCallbackResumeThread((void*&)msgChk2));
     double *dTotals = (double *)msgChk->getData();
@@ -345,8 +357,7 @@ void Main::StellarFeedback(double dTime, double dDelta)
     int i;
     for(i = 0; i < 5; i++) {
 	std::string labels[5] = {"Mass", "Metals", "Oxygen", "Iron", "Energy"};
-	if(verbosity > 1)
-	    CkPrintf("Total %s: %g\n", labels[i].c_str(), dTotals[i]);
+	CkPrintf("Total %s: %g\n", labels[i].c_str(), dTotals[i]);
 
         // Supress energy conservation warning if AGORA feedback is enabled
         if (!param.feedback->bAGORAFeedback) {
@@ -375,11 +386,59 @@ void TreePiece::initLWData(const CkCallback& cb)
     contribute(cb);
 }
 
+/// A piece's stellar feedback shared among the PEs of its process (CkLoop)
+struct FeedbackLoopData {
+    GravityParticle *particles;
+    const int *iStar;           ///< star particles to update
+    const Fdbk *fb;
+    double dTime;               ///< years
+    double dDeltaYr;
+    FBEffects *fbTotals;        ///< the piece's totals
+    CmiNodeLock lock;           ///< guards fbTotals
+};
+
+/// CkLoop chunk: stars iStar[start..end].  The result is the chunk's wall
+/// time.
+static void feedbackCkLoopChunk(int start, int end, void *result, int pnum,
+                                void *param)
+{
+    FeedbackLoopData *d = (FeedbackLoopData *)param;
+    double tStart = CkWallTimer();
+    // A private copy: the stellar lifetime functions keep scratch
+    // coefficients in mutable members.
+    Fdbk fb(*d->fb);
+    fb.sn.imf = fb.imf;
+    FBEffects fbTotals[NFEEDBACKS];
+    for(int j = 0; j < NFEEDBACKS; j++) {
+	fbTotals[j].dMassLoss = 0.0;
+	fbTotals[j].dEnergy = 0.0;
+	fbTotals[j].dMetals = 0.0;
+	fbTotals[j].dMIron = 0.0;
+	fbTotals[j].dMOxygen = 0.0;
+	}
+    // Only the stochastic IMF and quantized SNII draw random numbers; the
+    // CkLoop path is not taken with either, so this generator is unused.
+    Rand rndUnused;
+    for(int i = start; i <= end; i++)
+        fb.DoFeedback(&d->particles[d->iStar[i]], d->dTime, d->dDeltaYr,
+                      fbTotals, NULL, rndUnused);
+    CmiLock(d->lock);
+    for(int j = 0; j < NFEEDBACKS; j++) {
+	d->fbTotals[j].dMassLoss += fbTotals[j].dMassLoss;
+	d->fbTotals[j].dEnergy += fbTotals[j].dEnergy;
+	d->fbTotals[j].dMetals += fbTotals[j].dMetals;
+	d->fbTotals[j].dMIron += fbTotals[j].dMIron;
+	d->fbTotals[j].dMOxygen += fbTotals[j].dMOxygen;
+	}
+    CmiUnlock(d->lock);
+    *(double *)result = CkWallTimer() - tStart;
+}
 
 ///
 /// processor specific method for stellar feedback
 /// 
-void TreePiece::Feedback(const Fdbk &fb, double dTime, double dDelta, const CkCallback& cb)
+void TreePiece::Feedback(const Fdbk &fb, double dTime, double dDelta,
+                         int bCkLoop, const CkCallback& cb)
 {
     FBEffects fbTotals[NFEEDBACKS];
     double dDeltaYr;
@@ -387,6 +446,7 @@ void TreePiece::Feedback(const Fdbk &fb, double dTime, double dDelta, const CkCa
     dTime *= fb.dSecUnit/SECONDSPERYEAR ;
     dDeltaYr = max(dDelta,fb.dDeltaStarForm)*fb.dSecUnit/SECONDSPERYEAR ;
     fb.sn.imf = fb.imf;		// point sn imf at our imf
+    fb.sn.memo = dm->nsniaMemo();
     
     /* 0 out accumulator class before starting feedback */
     for(int i = 0; i < NFEEDBACKS; i++) {
@@ -397,12 +457,24 @@ void TreePiece::Feedback(const Fdbk &fb, double dTime, double dDelta, const CkCa
 	fbTotals[i].dMOxygen = 0.0;
 	}
 
+    // When few pieces hold many stars, their PEs work while the others wait
+    // at the reduction: share the stars among the PEs of the process.  Each
+    // star is independent, so the result is the same.  Not with a
+    // stochastic IMF or quantized SNII, which draw from the piece's random
+    // generator in particle order.
+    const bool bShare = bCkLoop && bUseCkLoopPar && !fb.sn.bUseStoch
+        && fb.sn.iNSNIIQuantum == 0 && otherIdlePesAvail();
+    std::vector<int> iStar;
+
     /* loop through particles */
     for(unsigned int i = 1; i <= myNumParticles; ++i) {
         GravityParticle *p = &myParticles[i];
         if(p->isStar()) {
             if(p->fTimeForm() >= 0.0) {
-                if(fb.sn.bUseStoch){
+                if(bShare) {
+                    iStar.push_back(i);
+                }
+                else if(fb.sn.bUseStoch){
                     fb.DoFeedback(p, dTime, dDeltaYr, fbTotals, dm->LWData, rndGen);
                 }
                 else {
@@ -426,6 +498,31 @@ void TreePiece::Feedback(const Fdbk &fb, double dTime, double dDelta, const CkCa
 	  p->fESNrate() = 0.0;	/* reset SN heating rate of gas to zero */
 	}
     }
+
+    if(bShare) {
+        // Two chunks per PE (the CkLoop library takes at most 64), at least
+        // two stars each
+        const int nChunk = std::min(std::min(2*CkMyNodeSize(), 64),
+                                    (int)iStar.size()/2);
+        if(nChunk >= 2) {
+            FeedbackLoopData d = {myParticles, iStar.data(), &fb, dTime,
+                                  dDeltaYr, fbTotals, CmiCreateLock()};
+            // The load balancer gets the CPU time of all chunks
+            double timeBefore = getObjTime();
+            double timeLoop;
+            LBTurnInstrumentOff();
+            CkLoop_Parallelize(feedbackCkLoopChunk, 1, &d, nChunk, 0,
+                               (int)iStar.size() - 1, 1, &timeLoop,
+                               CKLOOP_DOUBLE_SUM);
+            setObjTime(timeBefore + timeLoop);
+            LBTurnInstrumentOn();
+            CmiDestroyLock(d.lock);
+            }
+        else
+            for(int i : iStar)
+                fb.DoFeedback(&myParticles[i], dTime, dDeltaYr, fbTotals,
+                              NULL, rndGen);
+        }
 
     double dFeedback[NFEEDBACKS*3];
     for(int i = 0; i < NFEEDBACKS; i++) {
@@ -474,6 +571,18 @@ void Fdbk::DoFeedback(GravityParticle *p, double dTime, double dDeltaYr,
 
     double dSNIaMassStore=0.0;  /* Stores mass loss of Ia so as not to 
 				   double count it in wind feedback */
+
+    // What the SNII, SNIa, wind and UV effects all need: the masses of the
+    // stars that die at the end and at the start of this step, and the
+    // total mass of the IMF.
+    double dMStarMin = 0.0, dMStarMax = 0.0, dMtot = 0.0;
+    if (!bAGORAFeedback) {
+        double dStarLtimeMin = dTime - sfEvent.dTimeForm;
+        double dStarLtimeMax = dStarLtimeMin + dDeltaYr;
+        dMStarMin = pdva.StarMass(dStarLtimeMax, sfEvent.dMetals);
+        dMStarMax = pdva.StarMass(dStarLtimeMin, sfEvent.dMetals);
+        dMtot = imf->CumMass(0.0);
+        }
                                     
     /*
      * Call all the effects in order and accumulate them.
@@ -482,24 +591,27 @@ void Fdbk::DoFeedback(GravityParticle *p, double dTime, double dDeltaYr,
 	switch (j) {
 	case FB_SNII:
 	    if (bAGORAFeedback) break;
-	    sn.CalcSNIIFeedback(&sfEvent, dTime, dDeltaYr, &fbEffects, rndGen);
+	    sn.CalcSNIIFeedback(&sfEvent, dTime, dDeltaYr, dMStarMin, dMStarMax,
+                                dMtot, &fbEffects, rndGen);
 	    if (sn.dESN > 0)
 		p->fNSN() = fbEffects.dEnergy*MSOLG*fbEffects.dMassLoss/sn.dESN;
 	    break;
 	case FB_SNIA:
 	    if (bAGORAFeedback) break;
-	    sn.CalcSNIaFeedback(&sfEvent, dTime, dDeltaYr, &fbEffects);
+	    sn.CalcSNIaFeedback(&sfEvent, dMStarMin, dMStarMax, dMtot,
+                                &fbEffects);
 	    dSNIaMassStore=fbEffects.dMassLoss;
 	    break;
 	case FB_WIND:
 	    if (bAGORAFeedback) break;
-	    CalcWindFeedback(&sfEvent, dTime, dDeltaYr, &fbEffects);
+	    CalcWindFeedback(&sfEvent, dMStarMin, dMStarMax, dMtot, &fbEffects);
 	    if(dSNIaMassStore < fbEffects.dMassLoss)
 		fbEffects.dMassLoss -= dSNIaMassStore;
 	    break;
 	case FB_UV:
 	    if (bAGORAFeedback) break;
-	    CalcUVFeedback(&sfEvent, dTime, dDeltaYr, &fbEffects);
+	    CalcUVFeedback(&sfEvent, dTime, dDeltaYr, dMStarMin, dMStarMax,
+                           &fbEffects);
 	break;
 	case FB_AGORA:
 	    if (!bAGORAFeedback) break;
@@ -553,22 +665,17 @@ void Fdbk::DoFeedback(GravityParticle *p, double dTime, double dDeltaYr,
 #endif /*COOLING_MOLECULARH*/
 }
 
-void Fdbk::CalcWindFeedback(SFEvent *sfEvent, double dTime, /* current time in years */
-			    double dDelta, /* length of timestep (years) */
+void Fdbk::CalcWindFeedback(SFEvent *sfEvent,
+                            double dMinMass, /* mass of stars dying at the end of the step */
+                            double dMaxMass, /* mass of stars dying at its start */
+                            double dMTot, /* imf->CumMass(0.0) */
 			    FBEffects *fbEffects) const
 {
     double dMDying;
 
-    /* First determine if dying stars are between 1-8 Msolar
-     * stellar lifetimes corresponding to beginning and end of 
-     * current timestep with respect to starbirth time in yrs */
+    /* First determine if dying stars are between 1-8 Msolar */
     double dMmin=1.0;
     double dMmax=8.0;
-    double dMinLifetime = dTime - sfEvent->dTimeForm; 
-    double dMaxLifetime = dMinLifetime + dDelta;
-
-    double dMinMass = pdva.StarMass(dMaxLifetime, sfEvent->dMetals); 
-    double dMaxMass = pdva.StarMass(dMinLifetime, sfEvent->dMetals); 
     CkAssert(dMaxMass >= dMinMass);
 
     if (((dMinMass < dMmax) && (dMaxMass > dMmin)) && dMaxMass > dMinMass) {
@@ -587,7 +694,6 @@ void Fdbk::CalcWindFeedback(SFEvent *sfEvent, double dTime, /* current time in y
         dMinCumMass = imf->CumMassStoch(dMinMass, sfEvent->dLowNorm, sfEvent->rgdHMStars, sn.dStochCut);
         dMaxCumMass = imf->CumMassStoch(dMaxMass, sfEvent->dLowNorm, sfEvent->rgdHMStars, sn.dStochCut);
     }
-	double dMTot = imf->CumMass(0.0);
 	/* Find out mass fraction of dying stars, then multiply by the original
 	   mass of the star particle */
     /* If using stochastic, the CumMass method doesn't need to be renormalized */
@@ -624,6 +730,8 @@ void Fdbk::CalcWindFeedback(SFEvent *sfEvent, double dTime, /* current time in y
 void Fdbk::CalcUVFeedback(SFEvent *sfEvent, /**< Star to process */
                           double dTime, /**< current time in years */
                           double dDelta, /**< length of timestep (years) */
+                          double dMStarMin, /**< mass of stars dying at the end of the step */
+                          double dMStarMax, /**< mass of stars dying at its start */
                           FBEffects *fbEffects /**< [out] effects */) const
 {
     fbEffects->dMassLoss = 0.0;
@@ -631,13 +739,14 @@ void Fdbk::CalcUVFeedback(SFEvent *sfEvent, /**< Star to process */
     fbEffects->dMetals = 0.0;
     fbEffects->dMIron = 0.0;
     fbEffects->dMOxygen = 0.0;
+    // Without early feedback (the default) the energy below is zero: skip
+    // the stellar lifetime fit.
+    if(dEarlyETotal == 0.0)
+        return;
     /* stellar lifetimes corresponding to beginning and end of 
        current timestep with respect to starbirth time in yrs */
     double dStarLtimeMin = dTime - sfEvent->dTimeForm; 
     double dStarLtimeMax = dStarLtimeMin + dDelta;
-    /* masses corresponding to these stellar lifetimes in solar masses */
-    double dMStarMin = pdva.StarMass(dStarLtimeMax, sfEvent->dMetals); 
-    double dMStarMax = pdva.StarMass(dStarLtimeMin, sfEvent->dMetals); 
     
     if(dMStarMax < sn.dMSNIImax)
         return;                 // Supernove are going off.
@@ -709,7 +818,10 @@ double Fdbk::CalcLWFeedback(SFEvent *sfEvent, double dTime, /* current time in y
  */
 int DistStellarFeedbackSmoothParams::isSmoothActive(GravityParticle *p) 
 {
-    return p->isStar();
+    // fcnSmooth() returns at once for black holes (fTimeForm < 0) and for
+    // stars with no feedback this step (fMSN == 0), so only the others need
+    // their gas neighbours.
+    return p->isStar() && !(p->fTimeForm() < 0.0) && p->fMSN() != 0.0;
     }
 
 void DistStellarFeedbackSmoothParams::initTreeParticle(GravityParticle *p1)
@@ -773,7 +885,13 @@ void DistStellarFeedbackSmoothParams::combSmoothCache(GravityParticle *p1,
      * See kludgery notice above.
      */
     double fAddedMass = p2->mass - p2->curlv.x;
+#ifdef CORRPARTITION
+    double massOld = p1->mass;
+#endif
     p1->mass += fAddedMass;
+#ifdef CORRPARTITION
+    corrPartitionKeepVolume(p1, massOld);
+#endif
 #ifdef SUPERBUBBLE
     double fAddedMassHot = p2->massHot - p2->curlv.y;
     p1->massHot() += fAddedMassHot;
@@ -814,7 +932,7 @@ void DistStellarFeedbackSmoothParams::DistFBMME(GravityParticle *p,int nSmooth, 
 #ifdef SUPERBUBBLE
 	rs = 1.0; //Use a tophat kernel for superbubble feedback
 #else
-	rs = KERNEL(r2, nSmooth);
+	rs = KERNEL(r2, kernel);
 #endif
 	q = nList[i].p;
 	if(q->mass > fb.dMaxGasMass) {
@@ -853,7 +971,7 @@ void DistStellarFeedbackSmoothParams::DistFBMME(GravityParticle *p,int nSmooth, 
 #ifdef SUPERBUBBLE
 	rs = 1.0; //Use a tophat kernel for superbubble feedback
 #else
-	rs = KERNEL(r2, nSmooth);
+	rs = KERNEL(r2, kernel);
 #endif
 	/* Remember: We are dealing with total energy rate and total metal
 	 * mass, not energy/gram or metals per gram.  
@@ -873,7 +991,13 @@ void DistStellarFeedbackSmoothParams::DistFBMME(GravityParticle *p,int nSmooth, 
 	q->fMetals() += weight*p->fSNMetals();
 	q->fMFracOxygen() += weight*p->fMOxygenOut();
 	q->fMFracIron() += weight*p->fMIronOut();
+#ifdef CORRPARTITION
+	double massOld = q->mass;
+#endif
 	q->mass += weight*p->fMSN();
+#ifdef CORRPARTITION
+	corrPartitionKeepVolume(q, massOld);
+#endif
     if(weight > 0) TYPESet(q, TYPE_FEEDBACK);
 #ifdef SUPERBUBBLE
     CkAssert(q->uPred() < LIGHTSPEED*LIGHTSPEED/fb.dErgPerGmUnit);
@@ -934,7 +1058,7 @@ void DistStellarFeedbackSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth, 
 #ifdef SUPERBUBBLE
 	rs = 1.0; //Use a tophat kernel for superbubble feedback
 #else
-	rs = KERNEL(r2, nSmooth);
+	rs = KERNEL(r2, kernel);
 #endif
 	q = nList[i].p;
         CkAssert(TYPETest(q, TYPE_GAS));
@@ -994,7 +1118,7 @@ void DistStellarFeedbackSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth, 
 #ifdef SUPERBUBBLE
                 rs = 1.0; //Use a tophat kernel for superbubble feedback
 #else
-		rs = KERNEL(r2, nSmooth);
+		rs = KERNEL(r2, kernel);
 #endif
 		q = nList[i].p;
 #ifdef VOLUMEFEEDBACK
@@ -1015,7 +1139,7 @@ void DistStellarFeedbackSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth, 
 #ifdef SUPERBUBBLE
 	rs = 1.0; //Use a tophat kernel for superbubble feedback
 #else
-	rs = KERNEL(r2, nSmooth);
+	rs = KERNEL(r2, kernel);
 #endif
 	/*
 	 * N.B. This will be NEGATIVE, but that's OK since it will
@@ -1049,7 +1173,7 @@ void DistStellarFeedbackSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth, 
 #ifdef SUPERBUBBLE
                 rs = 1.0; //Use a tophat kernel for superbubble feedback
 #else
-                rs = KERNEL(r2, nSmooth);
+                rs = KERNEL(r2, kernel);
 #endif
 		/* Remember: We are dealing with total energy rate and total metal
 		 * mass, not energy/gram or metals per gram.  
@@ -1068,7 +1192,7 @@ void DistStellarFeedbackSmoothParams::fcnSmooth(GravityParticle *p,int nSmooth, 
 #ifdef SUPERBUBBLE
             rs = 1.0; //Use a tophat kernel for superbubble feedback
 #else
-	    rs = KERNEL(r2, nSmooth);
+	    rs = KERNEL(r2, kernel);
 #endif
 	    /* Remember: We are dealing with total energy rate and total metal
 	     * mass, not energy/gram or metals per gram.  
@@ -1136,7 +1260,10 @@ TreePiece::massMetalsEnergyCheck(int bPreDist, const CkCallback& cb)
 	    dTotals[2] += p->mass*p->fMFracOxygen();
 	    dTotals[3] += p->mass*p->fMFracIron();
 #ifdef SUPERBUBBLE
-	    dTotals[4] += p->massHot()*p->fESNrate();
+	    /* fESNrate is per unit hot mass if there is a hot phase,
+	       as in initTreeParticle() */
+	    if (p->massHot() > 0) dTotals[4] += p->massHot()*p->fESNrate();
+	    else
 #endif
 	    dTotals[4] += p->mass*p->fESNrate();
 	    }
@@ -1155,6 +1282,119 @@ TreePiece::massMetalsEnergyCheck(int bPreDist, const CkCallback& cb)
 	}
     contribute(sizeof(dTotals), dTotals, CkReduction::sum_double, cb);
     }
+
+#ifdef SUPERBUBBLE
+/// @brief Mark the hot feedback gas of a star formation substep at the end
+/// of the feedback, before gravity, where a collective is cheap: the sweep
+/// reads only the internal energy, the flags and the rung, which nothing
+/// changes before the promotion pass.  The promotion and sharing follow in
+/// the SPH passes of this substep (promoteHotGas()), concurrent with gravity.
+void Main::markHotGas()
+{
+    CkReductionMsg *msgHot;
+    treeProxy.markHotFeedback(param.dEvapMinTemp, dTime,
+                              CkCallbackResumeThread((void*&)msgHot));
+    const long *nHot = (long *)msgHot->getData();
+    nPromoteHot.assign(nHot, nHot + 4 + MAXRUNG);
+    delete msgHot;
+    bPromotePending = true;
+}
+
+/// @brief The hot gas promotion and sharing of a star formation substep:
+/// hot feedback gas picks cold neighbours to evaporate (promote), then
+/// shares its energy with them.  Runs in doSph() between the density pass
+/// and the pressure, as both read and change the internal energy and the
+/// density pass reads none of it; both are re-smooths over the balls the
+/// density pass just set.
+void Main::promoteHotGas(int activeRung)
+{
+    double startTime = CkWallTimer();
+    const long *nHot = nPromoteHot.data();
+    const long nHotFB = nHot[1];
+    CkPrintf("Promotion: %ld gas left the hot phase (flag cleared)\n", nHot[3 + MAXRUNG]);
+    long nHotInactive = 0;  // these use the ball of their last density pass
+    for(int r = 0; r < activeRung && r <= MAXRUNG; r++)
+        nHotInactive += nHot[2 + r];
+    CkPrintf("Promotion: %ld feedback gas, %ld hot, %ld of them below rung %d; hot per rung:",
+             nHot[0], nHotFB, nHotInactive, activeRung);
+    for(int r = 0; r <= MAXRUNG; r++)
+        if(nHot[2 + r] > 0)
+            CkPrintf(" %d:%ld", r, nHot[2 + r]);
+    CkPrintf("\n");
+    int nPromoted = 0;
+    if(nHotFB > 0) {
+        double a = csmTime2Exp(param.csm,dTime);
+        PromoteToHotGasSmoothParams pPHG(TYPE_GAS, 0, param.dEvapCoeffCode*a, param.dEvapMinTemp,
+                param.dErgPerGmUnit, param.dGmPerCcUnit, param.stfm->dDeltaStarForm, dTime);
+        // The pass's completion sums the promoted particles
+        // (iCountTypeAfter()).
+        CkReductionMsg *msgPromoted;
+        treeProxy.startReSmooth(prepareSmoothParams(&pPHG),
+                                CkCallbackResumeThread((void*&)msgPromoted));
+        nPromoted = *(int *)msgPromoted->getData();
+        delete msgPromoted;
+        }
+    // Sharing moves energy from hot particles to their promoted
+    // neighbours: without any promoted particle the pass changes nothing.
+    if(nPromoted != 0) {
+        ShareWithHotGasSmoothParams pSHG(TYPE_GAS, 0, param.dEvapMinTemp,
+                param.dErgPerGmUnit, param.dGmPerCcUnit);
+        treeProxy.startReSmooth(prepareSmoothParams(&pSHG), CkCallbackResumeThread());
+        }
+    CkPrintf("Promotion: %d promoted, took %g seconds.\n", nPromoted,
+             CkWallTimer() - startTime);
+}
+#endif
+
+#ifdef SUPERBUBBLE
+/// @brief Mark the particles that can promote cold neighbours to the hot
+/// phase: TYPE_FEEDBACK gas hotter than dEvapMinTemp gets TYPE_HOTFEEDBACK,
+/// every other particle loses it.  Flagged gas that is not in the hot phase
+/// (single phase, at most dEvapMinTemp and past its cooling shutoff) loses
+/// TYPE_FEEDBACK, so hot gas can evaporate it.  The feedback distribution
+/// flags every gas particle that receives ejecta, including the wind mass
+/// of old stars, before this sweep in every star formation step.  Also clears the promotion state of all gas, as the
+/// initialisation of the promotion pass does, so the pass can be skipped
+/// when nothing is hot.  Contributes, as longs: the flagged gas, the hot
+/// flagged gas, the hot flagged gas on each rung 0 .. MAXRUNG, and the gas
+/// whose flag was cleared.
+void TreePiece::markHotFeedback(double dEvapMinTemp, double dTime,
+                                const CkCallback& cb)
+{
+    std::vector<long> n(4 + MAXRUNG, 0);
+    for(unsigned int i = 1; i <= myNumParticles; ++i) {
+        GravityParticle *p = &myParticles[i];
+        TYPEReset(p, TYPE_HOTFEEDBACK);
+        if(!TYPETest(p, TYPE_GAS))
+            continue;
+        TYPEReset(p, TYPE_PROMOTED);
+        p->fPromoteSum() = 0;
+        p->fPromoteSumuPred() = 0;
+        p->fPromoteuPredInit() = p->uPred();
+        if(!TYPETest(p, TYPE_FEEDBACK))
+            continue;
+        n[0]++;
+#ifndef COOLING_NONE
+        double T = CoolCodeEnergyToTemperature(Cool(), &p->CoolParticle(),
+                                               p->uPred(),
+#ifdef COOLING_GRACKLE
+                                               p->fDensity,
+#endif
+                                               p->fMetals());
+        if(T > dEvapMinTemp) {
+            TYPESet(p, TYPE_HOTFEEDBACK);
+            n[1]++;
+            n[2 + std::min((int)p->rung, MAXRUNG)]++;
+            }
+        else if(p->massHot() == 0 && dTime >= p->fTimeCoolIsOffUntil()) {
+            TYPEReset(p, TYPE_FEEDBACK);
+            n[3 + MAXRUNG]++;
+            }
+#endif
+        }
+    contribute(n.size()*sizeof(long), n.data(), CkReduction::sum_long, cb);
+}
+#endif
 
 #ifdef SPLITGAS
 void TreePiece::SplitGas(double dInitGasMass, const CkCallback& cb)

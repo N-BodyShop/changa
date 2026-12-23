@@ -3,10 +3,13 @@
  \author Graeme Lufkin (gwl@u.washington.edu)
 */
 
+#include <cstdio>
+#include <unistd.h>
 #include "ParallelGravity.h"
 #include "DataManager.h"
 #include "Reductions.h"
 #include "formatted_string.h"
+#include "CkLoopAPI.h"
 
 #ifdef CUDA
 #include "hapi.h"
@@ -35,6 +38,12 @@ void DataManager::init() {
   oldNumChunks = 0;
   chunkRoots = NULL;
 #ifdef CUDA
+  // This process's device (as ProjectionsControl sets it on each PE): the
+  // constructing thread may not have it yet, and the pools below are set up
+  // on the current device
+  int numGpus;
+  cudaGetDeviceCount(&numGpus);
+  cudaSetDevice(CmiMyNode() % numGpus);
   // Initialize host memory pool (per OS process)
   hostPoolInit();
 
@@ -59,6 +68,8 @@ void DataManager::init() {
   d_localMoments = nullptr;
   d_localParts = nullptr;
   d_localVars = nullptr;
+  d_activeList = nullptr;
+  bufActiveList = NULL;
   d_remoteMoments = nullptr;
   d_remoteParts = nullptr;
   ewtGPU = nullptr;
@@ -67,11 +78,172 @@ void DataManager::init() {
   bRemoteDataTransferred.store(false);
 #endif
   Cool = CoolInit();
+  iCoolTimeGen = 0;
+  lockCoolTime = CmiCreateLock();
   LWData = LymanWernerTableInit();
   starLog = new StarLog();
   hmStarLog = new HMStarLog();
   lockStarLog = CmiCreateLock();
   lockHMStarLog = CmiCreateLock();
+  lockShuffle = CmiCreateLock();
+  nShuffleFillPending = 0;
+  lockSmoothSetup = CmiCreateLock();
+  nSmoothSetupExpected = 0;
+  lockSavedReplay = CmiCreateLock();
+  nSavedReplayExpected = 0;
+  for(int i = 0; i < nPartShareShards; i++)
+    partShareShards[i].lock = CmiCreateLock();
+  lockProcMoments = CmiCreateLock();
+  nProcMomentsPieces = 0;
+  for(int i = 0; i < nProcMomentsShards; i++)
+    procMomentsShards[i].lock = CmiCreateLock();
+  for(int i = 0; i < nMomentsServerShards; i++)
+    momentsServerShards[i].lock = CmiCreateLock();
+  nOwnerNode = 0;
+  ghosts.init(CkMyNodeSize());
+}
+
+/// @brief A piece of this process starts the remote part of its tree build.
+void DataManager::procMomentsEnter() {
+  CmiLock(lockProcMoments);
+  nProcMomentsPieces++;
+  CmiUnlock(lockProcMoments);
+}
+
+/// @brief A piece of this process has finished its tree build.  With none
+/// left, no piece waits for an entry, and the table is emptied for the
+/// next tree build.
+void DataManager::procMomentsLeave() {
+  CmiLock(lockProcMoments);
+  if(nProcMomentsPieces > 0 && --nProcMomentsPieces == 0) {
+    for(int i = 0; i < nProcMomentsShards; i++) {
+      CmiLock(procMomentsShards[i].lock);
+      procMomentsShards[i].table.clear();
+      CmiUnlock(procMomentsShards[i].lock);
+    }
+  }
+  CmiUnlock(lockProcMoments);
+}
+
+/// @brief Piece @a piece needs the moments of the remote node @a key.
+/// @return PROC_MOMENTS_SEND if no piece of this process has asked for them
+/// yet (the caller sends the request), PROC_MOMENTS_WAIT if the request is
+/// out (the reply will be passed on to @a piece), PROC_MOMENTS_READY if the
+/// reply is here (copied into @a reply).
+int DataManager::procMomentsRequest(Tree::NodeKey key, int piece,
+                                    ProcMoments &reply) {
+  int ret;
+  ProcMomentsShard &sh = procMomentsShard(key);
+  CmiLock(sh.lock);
+  auto ins = sh.table.emplace(key, ProcMoments());
+  ProcMoments &e = ins.first->second;
+  if(ins.second) {
+    e.requester = piece;
+    e.bFilled = false;
+    ret = PROC_MOMENTS_SEND;
+  } else if(e.bFilled) {
+    reply = e;
+    ret = PROC_MOMENTS_READY;
+  } else {
+    e.waiting.push_back(piece);
+    ret = PROC_MOMENTS_WAIT;
+  }
+  CmiUnlock(sh.lock);
+  return ret;
+}
+
+/// @brief The reply for @a key has reached the piece that asked for it:
+/// store it, and return in @a waiting the pieces to pass it on to.
+void DataManager::procMomentsArrived(Tree::NodeKey key,
+                                     const ProcMoments &reply,
+                                     std::vector<int> &waiting) {
+  ProcMomentsShard &sh = procMomentsShard(key);
+  CmiLock(sh.lock);
+  auto it = sh.table.find(key);
+  CkAssert(it != sh.table.end() && !it->second.bFilled);
+  if(it != sh.table.end() && !it->second.bFilled) {
+    ProcMoments &e = it->second;
+    waiting.swap(e.waiting);
+    const int requester = e.requester;
+    e = reply;
+    e.requester = requester;
+    e.bFilled = true;
+    e.waiting.clear();
+  }
+  CmiUnlock(sh.lock);
+}
+
+/// @brief Piece @a piece of this process starts a tree build: @a tp if it
+/// builds its local tree in TreePiece::mergeNonLocalRequestsDone(), else
+/// NULL (its moment requests go to the piece).
+void DataManager::momentsServerStart(int piece, TreePiece *tp) {
+  MomentsServerShard &sh = momentsServerShards[piece % nMomentsServerShards];
+  CmiLock(sh.lock);
+  if(tp != NULL) {
+    MomentsServer &e = sh.pieces[piece];
+    e.tp = tp;
+    e.bBuilt = false;
+    e.pending.clear();
+  } else {
+    sh.pieces.erase(piece);
+  }
+  CmiUnlock(sh.lock);
+}
+
+/// @brief Piece @a piece has built its local tree: the requests that
+/// waited for it go to the node queue in chunks, for any PE to answer.
+void DataManager::momentsServerBuilt(int piece) {
+  MomentsServerShard &sh = momentsServerShards[piece % nMomentsServerShards];
+  std::vector<std::pair<Tree::NodeKey, int> > pend;
+  CmiLock(sh.lock);
+  auto it = sh.pieces.find(piece);
+  if(it != sh.pieces.end()) {
+    it->second.bBuilt = true;
+    pend.swap(it->second.pending);
+  }
+  CmiUnlock(sh.lock);
+  const int nChunk = 8;
+  Tree::NodeKey keys[nChunk];
+  int senders[nChunk];
+  CkEntryOptions opts;
+  opts.setPriority((unsigned int) -110000000);
+  for(size_t i = 0; i < pend.size(); i += nChunk) {
+    const int n = std::min((size_t)nChunk, pend.size() - i);
+    for(int j = 0; j < n; j++) {
+      keys[j] = pend[i + j].first;
+      senders[j] = pend[i + j].second;
+    }
+    thisProxy[CkMyNode()].requestRemoteMomentsNode(n, keys, piece, senders,
+                                                   &opts);
+  }
+}
+
+/// @brief Moment requests for nodes @a keys of piece @a piece, from pieces
+/// @a senders; runs on any PE of the process.  Once the local tree of
+/// @a piece is built, its Internal and Bucket nodes stay as they are until
+/// the next tree build, so any PE can answer for them.  Requests that
+/// arrive earlier wait for momentsServerBuilt(); the rest go to the piece.
+void DataManager::requestRemoteMomentsNode(int n, const Tree::NodeKey *keys,
+                                           int piece, const int *senders) {
+  TreePiece *tp = NULL;
+  MomentsServerShard &sh = momentsServerShards[piece % nMomentsServerShards];
+  CmiLock(sh.lock);
+  auto it = sh.pieces.find(piece);
+  if(it != sh.pieces.end()) {
+    MomentsServer &e = it->second;
+    if(!e.bBuilt) {
+      for(int i = 0; i < n; i++) e.pending.emplace_back(keys[i], senders[i]);
+      CmiUnlock(sh.lock);
+      return;
+    }
+    tp = e.tp;
+  }
+  CmiUnlock(sh.lock);
+  CkEntryOptions opts;
+  opts.setPriority((unsigned int) -110000000);
+  for(int i = 0; i < n; i++)
+    if(tp == NULL || !tp->serveRemoteMomentsShared(keys[i], senders[i]))
+      treeProxy[piece].requestRemoteMoments(keys[i], senders[i], &opts);
 }
 
 #ifdef CUDA
@@ -89,8 +261,81 @@ void DataManager::acceptResponsibleIndex(const int* responsible, const int n,
 					 const CkCallback& cb) {
     responsibleIndex.resize(n);
     copy(responsible, responsible + n, responsibleIndex.begin());
+    setPlaceOfPiece();
     contribute(cb);
     }
+
+/// @brief Fill placeOfPiece from responsibleIndex, once per process
+/// and decomposition, so that each TreePiece finds its place without
+/// searching responsibleIndex (a search costs O(number of TreePieces)
+/// per piece).
+void DataManager::setPlaceOfPiece() {
+  placeOfPiece.assign(numTreePieces, (int)responsibleIndex.size());
+  for(int i = (int)responsibleIndex.size() - 1; i >= 0; i--)
+    placeOfPiece[responsibleIndex[i]] = i;
+}
+
+/// @brief A local TreePiece's domain received no particles in a re-sort
+/// into the old domains.
+/// @param place The domain's place in responsibleIndex.
+/// @param nBefore Particles the piece held before the re-sort.
+void DataManager::noteEmptiedPlace(int place, int nBefore) {
+  CmiLock(__nodelock);
+  emptiedPlaces.push_back(place);
+  emptiedPlaces.push_back(nBefore);
+  CmiUnlock(__nodelock);
+}
+
+/// @brief Contribute the (place, particles before) pairs of this
+/// process's emptied domains to a set reduction, and forget them.
+void DataManager::collectEmptiedDomains(const CkCallback& cb) {
+  std::vector<int> mine;
+  mine.swap(emptiedPlaces);
+  contribute(mine.size()*sizeof(int), mine.data(), CkReduction::set, cb);
+}
+
+/// @brief Drop the domains of TreePieces that received no particles in a
+/// re-sort into the old domains, as acceptFinalKeys() drops empty bins.
+/// The key range of a dropped domain goes to the next domain that is
+/// kept (to the last kept one at the end of the key range).  The dropped
+/// ranges hold no particles, so no particle changes TreePiece.  Every
+/// process gets the same list and so the same domains.
+/// @param n Number of dropped places.
+/// @param places Places in responsibleIndex to drop, ascending.
+void DataManager::dropEmptyDomains(const int n, const int* places,
+                                   const CkCallback& cb) {
+  const int nDom = responsibleIndex.size();
+  CkAssert(n < nDom);
+  std::vector<char> drop(nDom, 0);
+  for(int i = 0; i < n; i++)
+    drop[places[i]] = 1;
+
+  std::vector<int> kept;
+  kept.reserve(nDom - n);
+  for(int i = 0; i < nDom; i++)
+    if(!drop[i])
+      kept.push_back(i);
+
+  // Kept domain j ends where domain kept[j] ended, so it also takes the
+  // dropped domains just before it; the last one ends at the last key.
+  const int nKept = kept.size();
+  std::vector<SFC::Key> keys(nKept + 1);
+  std::vector<int> resp(nKept);
+  std::vector<int> counts(nKept);
+  keys[0] = boundaryKeys[0];
+  for(int j = 0; j < nKept; j++) {
+    const int i = kept[j];
+    resp[j] = responsibleIndex[i];
+    counts[j] = particleCounts[i];
+    keys[j + 1] = (j + 1 < nKept) ? boundaryKeys[i + 1] : boundaryKeys[nDom];
+  }
+
+  boundaryKeys.swap(keys);
+  responsibleIndex.swap(resp);
+  particleCounts.swap(counts);
+  setPlaceOfPiece();
+  contribute(cb);
+}
 
 void DataManager::acceptFinalKeys(const SFC::Key* keys, const int* responsible, uint64_t* bins, const int n, const CkCallback& cb) {
 
@@ -125,8 +370,13 @@ void DataManager::acceptFinalKeys(const SFC::Key* keys, const int* responsible, 
 
       } 
     }
+    // Trailing empty bins have no next domain to absorb them: the last
+    // kept domain takes them, so the domains still end at the last key,
+    // as when no bin is empty.
+    boundaryKeys.back() = keys[n - 1];
   }
 
+  setPlaceOfPiece();
 
   if(verbosity >= 3 && CkMyPe()==0){
     std::vector<int>::iterator iter1;
@@ -162,6 +412,280 @@ public:
   }
 };
 
+
+/// @brief Register a TreePiece's outgoing bins for the node-aggregated
+/// particle exchange (bNodeShuffle).
+///
+/// Called on the piece's own PE from TreePiece::unshuffleParticles,
+/// after computeShuffleBins().  The bins are read by startNodeShuffle()
+/// once the array reduction that follows has completed.
+void DataManager::registerShuffle(TreePiece *tp) {
+  CmiLock(lockShuffle);
+  shufflePieces.push_back(tp);
+  CmiUnlock(lockShuffle);
+}
+
+/// @brief Reduction target: every TreePiece has registered its bins
+/// and contributed its (index, node) pair.
+///
+/// Builds the piece-to-node map, sizes one NodeShuffleBuf per
+/// destination node with data, assigns every bin its offsets in that
+/// message, then asks each local piece to copy its bins in
+/// (TreePiece::fillNodeShuffle, which runs in parallel on the pieces'
+/// PEs).  The last piece to finish sends the messages
+/// (nodeShuffleFillDone).
+void DataManager::startNodeShuffle(CkReductionMsg *msg) {
+  nodeOfPiece.assign(numTreePieces, -1);
+  CkReduction::setElement *el = (CkReduction::setElement *)msg->getData();
+  while(el != NULL) {
+    int *d = (int *)el->data;
+    nodeOfPiece[d[0]] = d[1];
+    el = el->next();
+  }
+  delete msg;
+
+  int nNodes = CkNumNodes();
+  std::vector<int> nBins(nNodes, 0), nPart(nNodes, 0), nGas(nNodes, 0),
+      nStar(nNodes, 0), nLoads(nNodes, 0);
+  for(size_t i = 0; i < shufflePieces.size(); i++) {
+    std::vector<ShuffleBin> &bins = shufflePieces[i]->myShuffleBins;
+    for(size_t j = 0; j < bins.size(); j++) {
+      ShuffleBin &b = bins[j];
+      b.srcIndex = i;
+      b.destNode = nodeOfPiece[b.destPiece];
+      CkAssert(b.destNode >= 0 && b.destNode < nNodes);
+      b.iBin = nBins[b.destNode]++;
+      b.iPart = nPart[b.destNode];
+      nPart[b.destNode] += b.nPart;
+      b.iGas = nGas[b.destNode];
+      nGas[b.destNode] += b.nGas;
+      b.iStar = nStar[b.destNode];
+      nStar[b.destNode] += b.nStar;
+      b.iLoad = nLoads[b.destNode];
+      nLoads[b.destNode] += b.nLoads;
+    }
+  }
+
+  outShuffleBufs.assign(nNodes, (NodeShuffleBuf *)NULL);
+  int nMsgs = 0;
+  long nSent = 0;
+  for(int n = 0; n < nNodes; n++) {
+    if(nBins[n] == 0)
+      continue;
+    if(n == CkMyNode()) {
+      // intra-process: destination pieces copy straight out of the
+      // source pieces' arrays (handed over in fillNodeShuffle)
+      outShuffleBufs[n] = new NodeShuffleBuf(CkMyNode(), nBins[n], nLoads[n],
+                                             (int)shufflePieces.size());
+      outShuffleBufs[n]->nPart = nPart[n];
+      outShuffleBufs[n]->nGas = nGas[n];
+      outShuffleBufs[n]->nStar = nStar[n];
+    }
+    else {
+      // inter-process: arrays owned by the holder, sent as one
+      // nocopypost buffer
+      outShuffleBufs[n] = new NodeShuffleBuf(CkMyNode(), nBins[n], nPart[n],
+                                             nGas[n], nStar[n], nLoads[n]);
+    }
+    nMsgs++;
+    nSent += nPart[n];
+  }
+  if(verbosity >= 2) {
+    // Every bin is one (source piece, destination piece) pair with
+    // particles, i.e. exactly one message of the per-piece path.
+    long nBinsTotal = 0;
+    for(int n = 0; n < nNodes; n++)
+      nBinsTotal += nBins[n];
+    fprintf(stderr, "Node %d PE %d: node shuffle: %d pieces send %ld particles in %d node transfers; %ld bins (= per-piece messages)\n",
+             CkMyNode(), CkMyPe(), (int)shufflePieces.size(), nSent, nMsgs,
+             nBinsTotal);
+  }
+
+  nShuffleFillPending = shufflePieces.size();
+  if(nShuffleFillPending == 0) {
+    // No particles on this node; nothing to fill or send.
+    outShuffleBufs.clear();
+    return;
+  }
+  for(size_t i = 0; i < shufflePieces.size(); i++)
+    treePieces[shufflePieces[i]->thisIndex].fillNodeShuffle();
+}
+
+/// @brief A local TreePiece has copied its bins into the node
+/// messages; the last one to do so sends them.
+///
+/// Called on the pieces' PEs.  The message for this node itself is
+/// delivered by a direct call, outside the lock.
+void DataManager::nodeShuffleFillDone() {
+  CmiLock(lockShuffle);
+  int left = --nShuffleFillPending;
+  CmiUnlock(lockShuffle);
+  if(left > 0)
+    return;
+  std::vector<NodeShuffleBuf *> bufs;
+  bufs.swap(outShuffleBufs);
+  shufflePieces.clear();
+  NodeShuffleBuf *mine = NULL;
+  for(size_t n = 0; n < bufs.size(); n++) {
+    NodeShuffleBuf *b = bufs[n];
+    if(b == NULL)
+      continue;
+    if((int)n == CkMyNode()) {
+      mine = b;
+    }
+    else {
+      // The particle, gas and star arrays travel as one byte buffer in
+      // nocopypost chunks; every chunk carries the bin table so that
+      // the receiver can set up its landing buffer from whichever chunk
+      // arrives first.  The holder stays alive until the completion
+      // callbacks of all chunks have arrived.
+      int nChunks = b->nChunks();
+      b->nChunksPending = nChunks;
+      CmiLock(lockShuffle);
+      sentShuffleBufs.push_back(b);
+      CmiUnlock(lockShuffle);
+      CkCallback cb(CkIndex_DataManager::nodeShuffleSent(NULL),
+                    dMProxy[CkMyNode()]);
+      if(verbosity >= 2)
+        fprintf(stderr, "Node %d PE %d: node shuffle: zero-copy send to node %d: %d bins, %d particles, %zu bytes in %d chunks, source %p\n",
+                CkMyNode(), CkMyPe(), (int)n, b->nBins, b->nPart, b->nBytes, nChunks, (void *)b->data);
+      for(int c = 0; c < nChunks; c++) {
+        size_t off = (size_t)c*NODE_SHUFFLE_CHUNK_BYTES;
+        int len = (int)std::min((size_t)NODE_SHUFFLE_CHUNK_BYTES, b->nBytes - off);
+        dMProxy[n].acceptNodeShuffle(CkMyNode(), b->nBins, b->bins,
+            b->nLoads, b->loads, b->parts_per_phase,
+            b->nPart, b->nGas, b->nStar,
+            c, off, len, CkSendBuffer(b->data + off, cb));
+      }
+    }
+  }
+  if(mine != NULL)
+    deliverNodeShuffle(mine);
+}
+
+
+/// @brief Completion of the nocopypost transfer of one chunk of a node
+/// send; the holder (and its arrays) is freed after its last chunk.
+void DataManager::nodeShuffleSent(CkDataMsg *msg) {
+  CkNcpyBuffer *src = (CkNcpyBuffer *)(msg->data);
+  const char *ptr = (const char *)src->ptr;
+  NodeShuffleBuf *found = NULL;
+  NodeShuffleBuf *done = NULL;
+  CmiLock(lockShuffle);
+  for(size_t i = 0; i < sentShuffleBufs.size(); i++) {
+    NodeShuffleBuf *b = sentShuffleBufs[i];
+    if(ptr >= b->data && ptr < b->data + b->nBytes) {
+      found = b;
+      if(--b->nChunksPending == 0) {
+        done = b;
+        sentShuffleBufs.erase(sentShuffleBufs.begin() + i);
+      }
+      break;
+    }
+  }
+  CmiUnlock(lockShuffle);
+  delete msg;
+  if(verbosity >= 2)
+    fprintf(stderr, "Node %d PE %d: node shuffle: chunk sent, source %p%s\n",
+            CkMyNode(), CkMyPe(), (const void *)ptr,
+            found == NULL ? " (UNKNOWN BUFFER)" : "");
+  CkAssert(found != NULL);
+  delete done;
+}
+
+/// @brief Post entry method of one chunk of a node receive: the first
+/// chunk to arrive from a source node allocates the landing buffer for
+/// all of them; post this chunk's part of it.  Runs when the metadata
+/// (bin table, loads) arrives, before the data.
+void DataManager::acceptNodeShuffle(int srcNode, int nBins, ShuffleBin *bins,
+    int nLoads, double *loads, unsigned int *parts,
+    int nPart, int nGas, int nStar,
+    int iChunk, size_t offset, int nBytes, char *data,
+    CkNcpyBufferPost *ncpyPost) {
+  // Record the landing buffer BEFORE matching and posting: the data
+  // entry method may run before this one returns (the transfer can
+  // complete inside the runtime calls below when the peer answers
+  // within the same progress call), and it must find the entry.
+  CmiLock(lockShuffle);
+  NodeShuffleBuf *b;
+  std::map<int, NodeShuffleBuf *>::iterator it = postedShuffleBufs.find(srcNode);
+  if(it == postedShuffleBufs.end()) {
+    b = new NodeShuffleBuf(srcNode, nBins, nPart, nGas, nStar, nLoads);
+    memcpy(b->bins, bins, nBins*sizeof(ShuffleBin));
+    if(nLoads > 0) {
+      memcpy(b->loads, loads, nLoads*sizeof(double));
+      memcpy(b->parts_per_phase, parts, nLoads*sizeof(unsigned int));
+    }
+    b->nChunksPending = b->nChunks();
+    postedShuffleBufs[srcNode] = b;
+  }
+  else
+    b = it->second;
+  CmiUnlock(lockShuffle);
+  CkAssert(offset + nBytes <= b->nBytes);
+  if(verbosity >= 2)
+    fprintf(stderr, "Node %d PE %d: node shuffle: post for source node %d chunk %d: %d bins, %d particles, %d bytes, landing %p\n",
+             CkMyNode(), CkMyPe(), srcNode, iChunk, nBins, nPart, nBytes,
+             (void *)(b->data + offset));
+  // Tag: unique per (chunk, source node) on this node; one transfer per
+  // source node per decomposition, and decompositions do not overlap.
+  int tag = iChunk*CkNumNodes() + srcNode;
+  CkMatchBuffer(ncpyPost, 0, tag);
+  CkPostBuffer(b->data + offset, nBytes, tag);
+}
+
+/// @brief One chunk of a node receive has landed in the posted buffer;
+/// after the last chunk, hand the bins to the destination pieces.
+void DataManager::acceptNodeShuffle(int srcNode, int nBins, ShuffleBin *bins,
+    int nLoads, double *loads, unsigned int *parts,
+    int nPart, int nGas, int nStar,
+    int iChunk, size_t offset, int nBytes, char *data) {
+  if(verbosity >= 2)
+    fprintf(stderr, "Node %d PE %d: node shuffle: data from source node %d chunk %d: %d bins, %d particles, %d bytes, data %p\n",
+             CkMyNode(), CkMyPe(), srcNode, iChunk, nBins, nPart, nBytes,
+             (void *)data);
+  CmiLock(lockShuffle);
+  std::map<int, NodeShuffleBuf *>::iterator it = postedShuffleBufs.find(srcNode);
+  if(it == postedShuffleBufs.end())
+    CkAbort("node shuffle: data arrived from node %d with no posted buffer", srcNode);
+  NodeShuffleBuf *b = it->second;
+  // Checked before the decrement: once another chunk's entry has seen
+  // the count reach zero, b can be delivered and freed.
+  CkAssert(data == b->data + offset);
+  int left = --b->nChunksPending;
+  if(left == 0)
+    postedShuffleBufs.erase(it);
+  CmiUnlock(lockShuffle);
+  if(left == 0)
+    deliverNodeShuffle(b);
+}
+
+/// @brief Hand every bin of a received (or local) node buffer to its
+/// destination TreePiece.
+///
+/// The destination pieces on the other PEs of this process can copy
+/// their bins out and release them while this loop still runs, and the
+/// last release frees buf.  The loop therefore holds a reference of its
+/// own until its last send, so that it never reads a freed holder.
+void DataManager::deliverNodeShuffle(NodeShuffleBuf *buf) {
+  const int nBins = buf->nBins;
+  buf->nPending = nBins + 1;
+  for(int i = 0; i < nBins; i++) {
+    treePieces[buf->bins[i].destPiece].acceptNodeShuffleBin((intptr_t)buf, i);
+  }
+  releaseNodeShuffle(buf);
+}
+
+/// @brief A destination TreePiece is done with one bin of buf; free
+/// the holder (and its message or arrays) when the last bin is released.
+void DataManager::releaseNodeShuffle(NodeShuffleBuf *buf) {
+  CmiLock(lockShuffle);
+  int left = --buf->nPending;
+  CmiUnlock(lockShuffle);
+  if(left == 0)
+    delete buf;
+}
+
 void DataManager::pup(PUP::er& p) {
     CBase_DataManager::pup(p);
     p | treePieces;
@@ -179,9 +703,151 @@ void DataManager::notifyPresence(Tree::GenericTreeNode *root, TreePiece *tp) {
   CmiUnlock(__nodelock);
 }
 
+/// @brief A piece of this process has set up its particles for a smooth
+/// pass.  Returns true for the last piece of the process to arrive, with
+/// the indices of all of them in ready.  No piece migrates during a pass,
+/// so the location managers' counts are the pieces that will arrive.
+bool DataManager::smoothSetupArrive(int iPiece, std::vector<int> &ready)
+{
+    CmiLock(lockSmoothSetup);
+    if(nSmoothSetupExpected == 0)
+        for(int r = 0; r < CkMyNodeSize(); r++)
+            nSmoothSetupExpected +=
+                treePieces.ckLocalBranchOther(r)->getLocMgr()->numLocalElements();
+    smoothSetupArrived.push_back(iPiece);
+    const bool bLast = (int)smoothSetupArrived.size() == nSmoothSetupExpected;
+    if(bLast) {
+        ready.swap(smoothSetupArrived);
+        nSmoothSetupExpected = 0;
+        }
+    CmiUnlock(lockSmoothSetup);
+    return bLast;
+}
+
+/// @brief A piece of this process has set up a ReSmooth over saved
+/// neighbour lists (TreePiece::reSmoothSaved).  Returns true for the last
+/// piece of the process to arrive, with all of them and the ranks of their
+/// PEs in pieces.
+bool DataManager::savedReplayArrive(TreePiece *tp,
+                                    std::vector<std::pair<int, TreePiece *> > &pieces)
+{
+    CmiLock(lockSavedReplay);
+    if(nSavedReplayExpected == 0)
+        for(int r = 0; r < CkMyNodeSize(); r++)
+            nSavedReplayExpected +=
+                treePieces.ckLocalBranchOther(r)->getLocMgr()->numLocalElements();
+    savedReplayArrived.push_back(std::make_pair(CkMyRank(), tp));
+    const bool bLast = (int)savedReplayArrived.size() == nSavedReplayExpected;
+    if(bLast) {
+        pieces.swap(savedReplayArrived);
+        nSavedReplayExpected = 0;
+        }
+    CmiUnlock(lockSavedReplay);
+    return bLast;
+}
+
+/// @brief This PE missed a remote bucket's gravity particles (cache key key).
+/// Returns them if another PE of the process has already fetched them.
+/// Otherwise returns NULL, with bSend true if this PE must send the request
+/// and false if a request is in flight; its reply is then copied here.
+void *DataManager::partShareRequest(KeyType key, bool &bSend)
+{
+    void *data = NULL;
+    PartShareShard &s = partShareShard(key);
+    CmiLock(s.lock);
+    auto it = s.map.find(key);
+    if(it == s.map.end()) {
+        s.map.emplace(key, PartShareEntry());
+        bSend = true;
+        }
+    else {
+        bSend = false;
+        if(it->second.copy != NULL)
+            data = it->second.copy->data;
+        else
+            it->second.waiters.push_back(CkMyPe());
+        }
+    CmiUnlock(s.lock);
+    return data;
+}
+
+/// @brief A gravity particle reply arrived on this PE.  Returns true if it
+/// answers the process's request: a copy is then kept for later requests and
+/// waiters gets the PEs waiting for it.  Returns false for a copy forwarded
+/// to a waiting PE.
+bool DataManager::partShareArrived(CkCacheFillMsg<KeyType> *msg,
+                                   std::vector<int> &waiters)
+{
+    bool bFirst = false;
+    PartShareShard &s = partShareShard(msg->key);
+    CmiLock(s.lock);
+    auto it = s.map.find(msg->key);
+    if(it != s.map.end() && it->second.copy == NULL) {
+        auto *copy = (CkCacheFillMsg<KeyType> *) CkCopyMsg((void **) &msg);
+        // The copy is freed by partShareClear(), not by a PE's cache.
+        ((CacheParticle *) copy->data)->msg = NULL;
+        it->second.copy = copy;
+        waiters.swap(it->second.waiters);
+        bFirst = true;
+        }
+    CmiUnlock(s.lock);
+    return bFirst;
+}
+
+/// @brief Free the copies of a shared gravity particle map.
+template <class Map> static void freePartShareCopies(Map &m)
+{
+    for(auto &e : m)
+        if(e.second.copy != NULL) CkFreeMsg(e.second.copy);
+    m.clear();
+}
+
+/// @brief Drop the shared gravity particles of the previous tree.  The map
+/// is only swapped out here; a low-priority message frees its copies, so
+/// the tree build does not wait for the frees.
+void DataManager::partShareClear()
+{
+    bool bFree = false;
+    for(PartShareShard &s : partShareShards) {
+        std::map<KeyType, PartShareEntry> older;
+        CmiLock(s.lock);
+        older.swap(s.old);   // not freed yet: free it here
+        s.old.swap(s.map);
+        bFree |= !s.old.empty();
+        CmiUnlock(s.lock);
+        freePartShareCopies(older);
+        }
+    if(bFree) {
+        CkEntryOptions opts;
+        opts.setPriority((unsigned int) 2000000000);
+        thisProxy[CkMyNode()].freeOldPartShare(&opts);
+        }
+}
+
+/// @brief Free the swapped-out shared gravity particles (partShareClear()).
+void DataManager::freeOldPartShare()
+{
+    for(PartShareShard &s : partShareShards) {
+        std::map<KeyType, PartShareEntry> old;
+        CmiLock(s.lock);
+        old.swap(s.old);
+        CmiUnlock(s.lock);
+        freePartShareCopies(old);
+        }
+}
+
 /// \brief Clear registeredTreePieces on this node.
 void DataManager::clearRegisteredPieces(const CkCallback& cb) {
     registeredTreePieces.removeAll();
+    // pieces that have moved away since the last tree build
+    for(int i = 0; i < nMomentsServerShards; i++)
+        momentsServerShards[i].pieces.clear();
+    if(nOwnerNode != (int)numTreePieces) {
+        ownerNode.reset(new std::atomic<int>[numTreePieces]);
+        for(unsigned int i = 0; i < numTreePieces; i++)
+            ownerNode[i].store(-1, std::memory_order_relaxed);
+        nOwnerNode = numTreePieces;
+    }
 #ifdef CUDA
     registeredPEs.clear();
 #endif
@@ -196,6 +862,9 @@ void DataManager::clearRegisteredPieces(const CkCallback& cb) {
 /// @param msg contains the callback for when we are done.
 ///
 void DataManager::combineLocalTrees(CkReductionMsg *msg) {
+  // Shared particles of the old tree's buckets: the previous gravity
+  // walks, the only users, have finished.
+  partShareClear();
   int totalChares = registeredTreePieces.size();
   if (totalChares > 0) {
 #ifdef PRINT_MERGED_TREE
@@ -232,7 +901,7 @@ void DataManager::combineLocalTrees(CkReductionMsg *msg) {
     for(int i = 0; i < registeredTreePieces.length(); i++){
       gtn.push_back(registeredTreePieces[i].root);
     }
-    root = buildProcessorTree(totalChares, &gtn[0]);
+    root = buildProcessorTreeShared(totalChares, &gtn[0]);
 
 #ifdef PRINT_MERGED_TREE
     ostringstream dmName;
@@ -280,6 +949,15 @@ void DataManager::combineLocalTrees(CkReductionMsg *msg) {
         EwaldInit();
     }
     
+  } else {
+    // No piece of this process holds particles: no merged tree (and no
+    // node-cache phase, see TreePiece::startGravity()).  Free the previous
+    // one, whose nodes point into the pieces' old trees.
+    for (int i = 0; i < nodeTable.length(); i++) {
+      delete nodeTable[i];
+    }
+    nodeTable.clear();
+    root = NULL;
   }
   contribute(*(CkCallback*)msg->getData());
   delete msg;
@@ -298,6 +976,9 @@ Tree::GenericTreeNode *DataManager::pickNodeFromMergeList(int n, GenericTreeNode
   nUnresolved = 0;
 
   for (int i=0; i<n; ++i) {
+    // buildProcessorTree reads the children of the boundary nodes next:
+    // fetch them (they follow the GenericTreeNode part) with the node.
+    __builtin_prefetch((char *)gtn[i] + sizeof(GenericTreeNode));
     Tree::NodeType nt = gtn[i]->getType();
     if (nt == Tree::Internal || nt == Tree::Bucket) {
       // we can use this directly, noone else can have it other than NL
@@ -343,7 +1024,8 @@ const char *typeString(NodeType type);
  * @param gtn array of nodes to process.  This contains the pointers
  * to the copies in each treepiece of an identical node.
  */
-Tree::GenericTreeNode *DataManager::buildProcessorTree(int n, Tree::GenericTreeNode **gtn) {
+Tree::GenericTreeNode *DataManager::buildProcessorTree(int n, Tree::GenericTreeNode **gtn,
+                                                       CkVec<GenericTreeNode *> &table) {
 #ifdef CUDA
   cumNumReplicatedNodes += (n-1);
 #endif
@@ -376,7 +1058,7 @@ Tree::GenericTreeNode *DataManager::buildProcessorTree(int n, Tree::GenericTreeN
     // keep track if all the children are internal, in which case we have to
     // change this node type too from boundary to internal
     bool isInternal = true;
-    nodeTable.push_back(newNode);
+    table.push_back(newNode);
     CkVec<Tree::GenericTreeNode*> newgtn;
     // Recurse into common children.
     for (int child=0; child<gtn[0]->numChildren(); ++child) {
@@ -387,7 +1069,7 @@ Tree::GenericTreeNode *DataManager::buildProcessorTree(int n, Tree::GenericTreeN
           //CkPrintf("[%d] (%llu,%s) add child (%llu,%s)\n", CkMyPe(), pickedNode->getKey(), typeString(pickedNode->getType()), childNode->getKey(), typeString(childNode->getType()));
         }
       }
-      Tree::GenericTreeNode *ch = buildProcessorTree(newgtn.length(), &newgtn[0]);
+      Tree::GenericTreeNode *ch = buildProcessorTree(newgtn.length(), &newgtn[0], table);
       newgtn.length() = 0;
       newNode->setChildren(child, ch);
       if (ch->getType() == Tree::Boundary || ch->getType() == Tree::NonLocal || ch->getType() == Tree::NonLocalBucket) isInternal = false;
@@ -397,6 +1079,109 @@ Tree::GenericTreeNode *DataManager::buildProcessorTree(int n, Tree::GenericTreeN
     }
     return newNode;
   }
+}
+
+/// A subtree of the process tree that one CkLoop chunk makes
+struct ProcTreeTask {
+  std::vector<Tree::GenericTreeNode *> gtn; ///< the copies of its root
+  Tree::GenericTreeNode *parent;            ///< the node it hangs from
+  int child;                                ///< its child index there
+  Tree::GenericTreeNode *result;
+  CkVec<Tree::GenericTreeNode *> table;     ///< the nodes it made
+};
+
+/// Top of the process tree: as buildProcessorTree(), but the subtrees
+/// nLevels below gtn become tasks (their parents record the tasks'
+/// results later).  The nodes made here go into top, parents first.
+Tree::GenericTreeNode *DataManager::buildProcessorTreeTop(int n,
+    Tree::GenericTreeNode **gtn, int nLevels, std::vector<ProcTreeTask> &tasks,
+    std::vector<Tree::GenericTreeNode *> &top) {
+  int nUnresolved;
+  int pickedIndex;
+  GenericTreeNode *pickedNode = pickNodeFromMergeList(n,gtn,nUnresolved,pickedIndex);
+  if(nUnresolved <= 1)
+    return pickedNode;
+  Tree::GenericTreeNode *newNode = pickedNode->clone();
+#if INTERLIST_VER > 0
+  newNode->startBucket = -1;
+#endif
+  nodeTable.push_back(newNode);
+  top.push_back(newNode);
+  CkVec<Tree::GenericTreeNode*> newgtn;
+  for (int child=0; child<gtn[0]->numChildren(); ++child) {
+    for (int i=0; i<n; ++i)
+      if (gtn[i]->getType() == Tree::Boundary)
+        newgtn.push_back(gtn[i]->getChildren(child));
+    if (nLevels > 1)
+      newNode->setChildren(child, buildProcessorTreeTop(newgtn.length(),
+                                    &newgtn[0], nLevels - 1, tasks, top));
+    else {
+      tasks.push_back(ProcTreeTask());
+      ProcTreeTask &t = tasks.back();
+      t.gtn.assign(&newgtn[0], &newgtn[0] + newgtn.length());
+      t.parent = newNode;
+      t.child = child;
+      t.result = NULL;
+    }
+    newgtn.length() = 0;
+  }
+  return newNode;
+}
+
+/// CkLoop chunk of buildProcessorTreeShared(): tasks start..end
+static void procTreeChunk(int start, int end, void *result, int pnum,
+                          void *param) {
+  std::pair<DataManager *, std::vector<ProcTreeTask> *> *d =
+    (std::pair<DataManager *, std::vector<ProcTreeTask> *> *)param;
+  for (int k = start; k <= end; k++) {
+    ProcTreeTask &t = (*d->second)[k];
+    t.result = d->first->buildProcessorTree(t.gtn.size(), &t.gtn[0], t.table);
+  }
+}
+
+/// \brief buildProcessorTree() with the subtrees below the top levels
+/// shared among the PEs of the process (CkLoop): the other PEs wait for
+/// the process tree anyway.  The tree is the same.
+Tree::GenericTreeNode *DataManager::buildProcessorTreeShared(int n,
+    Tree::GenericTreeNode **gtn) {
+#ifndef CUDA
+  if (bUseCkLoopPar && CkMyNodeSize() > 1) {
+    std::vector<ProcTreeTask> tasks;
+    std::vector<Tree::GenericTreeNode *> top;
+    // About 256 subtrees, for 64 chunks of a few each
+    const int nChild = gtn[0]->numChildren();
+    int nLevels = 1;
+    for (int m = nChild; m < 256; m *= nChild) nLevels++;
+    Tree::GenericTreeNode *r = buildProcessorTreeTop(n, gtn, nLevels, tasks,
+                                                     top);
+    if (!tasks.empty()) {
+      std::pair<DataManager *, std::vector<ProcTreeTask> *> d(this, &tasks);
+      CkLoop_Parallelize(procTreeChunk, 1, &d,
+                         std::min((int)tasks.size(), 64), 0,
+                         (int)tasks.size() - 1);
+    }
+    for (size_t k = 0; k < tasks.size(); k++) {
+      tasks[k].parent->setChildren(tasks[k].child, tasks[k].result);
+      for (int i = 0; i < tasks[k].table.length(); i++)
+        nodeTable.push_back(tasks[k].table[i]);
+    }
+    // A top node is internal if none of its children is boundary or
+    // non-local: decide for the children first
+    for (int k = (int)top.size() - 1; k >= 0; --k) {
+      bool isInternal = true;
+      for (int child = 0; child < top[k]->numChildren(); ++child) {
+        Tree::NodeType t = top[k]->getChildren(child)->getType();
+        if (t == Tree::Boundary || t == Tree::NonLocal
+            || t == Tree::NonLocalBucket)
+          isInternal = false;
+      }
+      if (isInternal)
+        top[k]->setType(Internal);
+    }
+    return r;
+  }
+#endif
+  return buildProcessorTree(n, gtn, nodeTable);
 }
 
 /// \brief Fill in chunkRootTable, mapping keys to nodes.
@@ -451,11 +1236,25 @@ void DataManager::getChunks(int &num, Tree::NodeKey *&roots) {
 }
 
 /*
- * obtain memory utilization statistics
+ * obtain memory utilization statistics: the resident size of the process
+ * in MB, from /proc/self/statm (a read of the kernel's counters).
+ * CmiMemoryUsage() (malloc's bytes in use; mallinfo2() in reconverse)
+ * walks every free chunk of every malloc arena, and the walk grows as the
+ * heap fragments: on one hyades node it took 33 ms at the start of a Sedov
+ * 128^3 run and 60 ms after 200 big steps, 9 s of the 165 s run.  It is
+ * the fallback where /proc is missing.
  */
 void DataManager::memoryStats(const CkCallback& cb)
 {
-    int mem = CmiMemoryUsage()/(1024*1024);
+    int mem = -1;
+    if(FILE *f = fopen("/proc/self/statm", "r")) {
+        unsigned long long size = 0, resident = 0;
+        if(fscanf(f, "%llu %llu", &size, &resident) == 2)
+            mem = (int)(resident*sysconf(_SC_PAGESIZE)/(1024*1024));
+        fclose(f);
+    }
+    if(mem < 0)
+        mem = CmiMemoryUsage()/(1024*1024);
     contribute(sizeof(int), &mem, CkReduction::max_int, cb);
     }
 
@@ -639,8 +1438,9 @@ void DataManager::startEwaldGPU() {
   ewaldCallback
     = new CkCallback(CkIndex_DataManager::finishEwaldGPU(), CkMyNode(), dMProxy);
 
-  DataManagerEwald(d_localParts, d_localVars, ewtGPU, cachedData,
-                   savedNumTotalParticles, stream, ewaldCallback);
+  DataManagerEwald(d_localParts, d_localVars, d_activeList, ewtGPU, cachedData,
+                   d_activeList != nullptr ? savedNumActiveParticles : savedNumTotalParticles,
+                   stream, ewaldCallback);
 }
 
 /// @brief Callback from Ewald kernel launch on GPU
@@ -666,10 +1466,10 @@ void DataManager::finishLocalWalk() {
 
 #ifdef GPU_LOCAL_TREE_WALK
 #ifdef PINNED_HOST_MEMORY
-  // Direct free for large local tree buffers (bypasses pool but logs analytics)
+  // Back to the pinned pool: cudaFreeHost would wait for the device
   const char* funcTag = "DataManager::finishLocalWalk";
-  hostFree(bufLocalMoments, funcTag);
-  hostFree(bufLocalParts, funcTag);
+  hostPoolFree(bufLocalMoments, funcTag);
+  hostPoolFree(bufLocalParts, funcTag);
 #else
   free(bufLocalMoments);
   free(bufLocalParts);
@@ -697,6 +1497,15 @@ void DataManager::finishLocalWalk() {
 void DataManager::startLocalWalk() {
     delete localTransferCallback;
     bLocalDataTransferred.store(true);
+    // The active list is on the device now
+    if (bufActiveList != NULL) {
+#ifdef PINNED_HOST_MEMORY
+        hostPoolFree(bufActiveList, "DataManager::startLocalWalk");
+#else
+        free(bufActiveList);
+#endif
+        bufActiveList = NULL;
+    }
 
     // Delayed local kernels can now launch (remote may have completed first).
     int pe;
@@ -739,8 +1548,10 @@ void DataManager::startLocalWalk() {
     lwReq->state = NULL;
     lwReq->node = true;
     lwReq->remote = false;
+    lwReq->d_activeList = d_activeList;
     lwReq->firstParticle = 0;
-    lwReq->lastParticle = savedNumTotalParticles-1;
+    lwReq->lastParticle = (d_activeList != nullptr ? savedNumActiveParticles
+                           : savedNumTotalParticles) - 1;
 
     lwReq->rootIdx = 0;
     lwReq->theta = theta;
@@ -831,7 +1642,7 @@ void DataManager::donePrefetch(int chunk){
     if(sRemMoments > 0) {
 #ifdef PINNED_HOST_MEMORY
 	const char* funcTag = "DataManager::transferPrefetch";
-	hostMalloc(&bufRemoteMoments, sRemMoments, funcTag);
+	hostPoolMalloc(&bufRemoteMoments, sRemMoments, funcTag);
 #else
 	bufRemoteMoments = (CudaMultipoleMoments *) malloc(sRemMoments);
 #endif
@@ -843,7 +1654,7 @@ void DataManager::donePrefetch(int chunk){
     if(sRemParts > 0) {
 #ifdef PINNED_HOST_MEMORY
 	const char* funcTag = "DataManager::transferPrefetch";
-	hostMalloc(&bufRemoteParts, sRemParts, funcTag);
+	hostPoolMalloc(&bufRemoteParts, sRemParts, funcTag);
 #else
 	bufRemoteParts = (CompactPartData *) malloc(sRemParts);
 #endif
@@ -883,15 +1694,25 @@ static inline void addNodeToListPtr(GenericTreeNode *nd,
 }
 
 /// @brief add a node with walk information to the moment list and
-/// record its index
+/// record its index.  The box of a bucket is the target box of the GPU
+/// walk's opening tests: with -actbox it is the box of the bucket's active
+/// particles, as in the CPU walks.  A remote walk that leaves a boundary
+/// node to the local walk and a local walk that opens it (a larger box)
+/// would drop the node's non-local part.
 #ifdef GPU_LOCAL_TREE_WALK
 static inline void addTreeNodeToList(GenericTreeNode *nd,
                                      CkVec<CudaMultipoleMoments> &list,
-                                     int &index) {
+                                     int &index, int activeRung) {
     nd->nodeArrayIndex = index;
     CudaMultipoleMoments cmm(nd->moments);
-    cmm.lesser_corner = nd->boundingBox.lesser_corner;
-    cmm.greater_corner = nd->boundingBox.greater_corner;
+    // A bucket without active particles was not visited by
+    // setActiveBoxes(): its activeBox is stale
+    const bool bActive = gravActiveBox && nd->getType() == Bucket
+        && nd->rungs >= activeRung;
+    OrientedBox<cosmoType> &box = bActive ? nd->activeBox
+                                          : nd->boundingBox;
+    cmm.lesser_corner = box.lesser_corner;
+    cmm.greater_corner = box.greater_corner;
     cmm.children[0] = -1;
     cmm.children[0] = -1;
     list.push_back(cmm);
@@ -937,6 +1758,8 @@ PendingBuffers *DataManager::serializeRemoteChunk(GenericTreeNode *node){
 
   postPrefetchMoments->length() = 0;
   postPrefetchParticles->length() = 0;
+  // Indices into the previous chunk's particle buffer are stale
+  cachedPartsOnGpu.clear();
 
   // fill up postPrefetchMoments with node moments
   int nodeIndex = 0;
@@ -992,7 +1815,8 @@ PendingBuffers *DataManager::serializeRemoteChunk(GenericTreeNode *node){
           if (p != ctPart->end() && p->second->replyRecvd) {
             // found particles
             // mark presence and add to data to ship
-            parts = (ExternalGravityParticle *)p->second->data;
+            // The entry is a CacheParticle: header, then the particles
+            parts = ((CacheParticle *)p->second->data)->part;
             cachedPartsOnGpu[key] = partIndex;
 #ifdef CUDA_DM_PRINT_TREES
             CkPrintf("(%d) type %s parts (key %ld) start: %d\n", CkMyPe(),
@@ -1030,11 +1854,13 @@ void DataManager::serializeLocal(GenericTreeNode *nodeRoot){
   int numTreePieces = registeredTreePieces.length();
   int numNodes = 0;
   int numParticles = 0;
+  int numActive = 0;
 
   for(int i = 0; i < numTreePieces; i++){
     TreePiece *tp = registeredTreePieces[i].treePiece;
     numNodes += tp->getNumNodes();
     numParticles += tp->getDMNumParticles();
+    numActive += tp->getNumActiveParticles();
   }
   numNodes -= cumNumReplicatedNodes;
 
@@ -1044,6 +1870,9 @@ void DataManager::serializeLocal(GenericTreeNode *nodeRoot){
 
   // fill up postPrefetchMoments with node moments
   int nodeIndex = 0;
+#ifdef GPU_LOCAL_TREE_WALK
+  const int activeRung = registeredTreePieces[0].treePiece->getActiveRung();
+#endif
 
 #ifdef CUDA_DM_PRINT_TREES
   CkPrintf("*************\n");
@@ -1067,14 +1896,14 @@ void DataManager::serializeLocal(GenericTreeNode *nodeRoot){
     else if(type == Bucket || type == NonLocalBucket){ // NLB
       // don't need the particles, only the moments
 #ifdef GPU_LOCAL_TREE_WALK
-        addTreeNodeToList(node,localMoments,nodeIndex);
+        addTreeNodeToList(node,localMoments,nodeIndex,activeRung);
 #else
         addNodeToList(node,localMoments,nodeIndex);
 #endif //GPU_LOCAL_TREE_WALK
     }
     else if(type == Boundary || type == Internal){ // B,I 
 #ifdef GPU_LOCAL_TREE_WALK
-        addTreeNodeToList(node,localMoments,nodeIndex);
+        addTreeNodeToList(node,localMoments,nodeIndex,activeRung);
 #else
         addNodeToList(node,localMoments,nodeIndex);
 #endif //GPU_LOCAL_TREE_WALK
@@ -1092,6 +1921,7 @@ void DataManager::serializeLocal(GenericTreeNode *nodeRoot){
   // used later, when copying particle vars back to the host
   savedNumTotalParticles = numParticles;
   savedNumTotalNodes = localMoments.length();
+  savedNumActiveParticles = numActive;
 
 #ifdef CUDA_DM_PRINT_TREES
   CkPrintf("*************\n");
@@ -1103,16 +1933,25 @@ void DataManager::serializeLocal(GenericTreeNode *nodeRoot){
   size_t sLocalParts = numParticles*sizeof(CompactPartData);
   size_t sLocalMoments = localMoments.length()*sizeof(CudaMultipoleMoments);
 #ifdef PINNED_HOST_MEMORY
-  // Bypass pool for large local tree buffers (but log analytics)
   const char* funcTag = "DataManager::sendLocalData";
-  hostMalloc(&bufLocalParts, sLocalParts, funcTag);
-  hostMalloc(&bufLocalMoments, sLocalMoments, funcTag);
+  hostPoolMalloc(&bufLocalParts, sLocalParts, funcTag);
+  hostPoolMalloc(&bufLocalMoments, sLocalMoments, funcTag);
 #else
   bufLocalParts = (CompactPartData *) malloc(sLocalParts);
   bufLocalMoments = (CudaMultipoleMoments *) malloc(sLocalMoments);
 #endif
+  // The local walk and Ewald run for the active particles only
+  bufActiveList = NULL;
+  if (numActive < numParticles) {
+#ifdef PINNED_HOST_MEMORY
+    hostPoolMalloc(&bufActiveList, std::max(numActive, 1)*sizeof(int), funcTag);
+#else
+    bufActiveList = (int *) malloc(std::max(numActive, 1)*sizeof(int));
+#endif
+  }
 
   int pTPindex = 0;
+  int activeIndex = 0;
   treePiecesBufferFilled = 0;
   for(int i = 0; i < numTreePieces; i++){
       // Give fillGPUBuffer priority over SPH
@@ -1120,10 +1959,12 @@ void DataManager::serializeLocal(GenericTreeNode *nodeRoot){
       fillGPUMsg *msg = new (8*sizeof(int)) fillGPUMsg;
       msg->partIndex = pTPindex;
       msg->nParts = numParticles;
+      msg->activeIndex = activeIndex;
       *((int *)CkPriorityPtr(msg)) = -100000000 - i;
       CkSetQueueing(msg,CK_QUEUEING_IFIFO);
       treePieces[registeredTreePieces[i].treePiece->getIndex()].fillGPUBuffer(msg);
       pTPindex += registeredTreePieces[i].treePiece->getDMNumParticles();
+      activeIndex += registeredTreePieces[i].treePiece->getNumActiveParticles();
       }
 }
 
@@ -1220,6 +2061,8 @@ void DataManager::transferLocalToGPU(int numParticles)
   DataManagerTransferLocalTree(bufLocalMoments, sLocalMoments, bufLocalParts,
                                sLocalParts, sLocalVars,
 			       (void **)&d_localMoments, (void **)&d_localParts, (void **)&d_localVars,
+                               bufActiveList, std::max(savedNumActiveParticles, 1)*sizeof(int),
+                               (void **)&d_activeList,
 			       stream, numParticles,
                                localTransferCallback);
 }
@@ -1296,7 +2139,7 @@ void DataManager::transferParticleVarsBack(bool bFromEwald){
     if(savedNumTotalParticles > 0){
 #ifdef PINNED_HOST_MEMORY
       const char* funcTag = "DataManager::transferParticleVarsBack";
-      hostMalloc(&buf, savedNumTotalParticles*sizeof(VariablePartData), funcTag);
+      hostPoolMalloc(&buf, savedNumTotalParticles*sizeof(VariablePartData), funcTag);
 #else
       buf = (VariablePartData *) malloc(savedNumTotalParticles*sizeof(VariablePartData));
 #endif
@@ -1349,6 +2192,62 @@ void DataManager::updateParticles(UpdateParticlesStruct *data){
 
 }
 
+/// @brief A piece starts gravity on rung iRung: the first piece of the
+/// process notes the start time.
+void DataManager::gravityStart(int iRung, int bUseCpu)
+{
+    if(nGravStarted.fetch_add(1) == 0) {
+        tGravStart = CmiWallTimer();
+        iGravRung = iRung;
+        iGravPath = bUseCpu ? 0 : 1;
+        bGravRecordTaken.store(false);
+    }
+}
+
+/// @brief A piece has finished its gravity walks.
+void DataManager::gravityPieceDone()
+{
+    const double t = CmiWallTimer();
+    double tOld = tGravEnd.load();
+    while(tOld < t && !tGravEnd.compare_exchange_weak(tOld, t))
+        ;
+}
+
+/// @brief Called by every piece after all pieces have finished gravity.
+/// The first piece of the process gets the record of the process and
+/// updates its mean times, the others get zeros (for a max reduction).
+/// The record: the mean time on the CPU and on the GPU on this rung, the
+/// smaller of the two, the time of this call and the active particles.
+void DataManager::gravityRecord(double rec[nGravRecord])
+{
+    for(int i = 0; i < nGravRecord; i++)
+        rec[i] = 0.0;
+    if(bGravRecordTaken.exchange(true))
+        return;
+    if(tGravMean.empty()) {
+        tGravMean.assign(2*(MAXRUNG + 1), 0.0);
+        iGravLastPath.assign(MAXRUNG + 1, -1);
+    }
+    const double tEnd = tGravEnd.load();
+    const double t = tEnd > tGravStart ? tEnd - tGravStart : 0.0;
+    double *tm = &tGravMean[2*iGravRung];
+    if(t > 0.0) {
+        tm[iGravPath] = (iGravLastPath[iGravRung] == iGravPath
+                         && tm[iGravPath] > 0.0)
+            ? 0.7*tm[iGravPath] + 0.3*t : t;
+        iGravLastPath[iGravRung] = iGravPath;
+    }
+    rec[0] = tm[0];
+    rec[1] = tm[1];
+    rec[2] = (tm[0] > 0.0 && tm[1] > 0.0) ? std::min(tm[0], tm[1])
+        : std::max(tm[0], tm[1]);
+    rec[3] = t;
+    rec[4] = (double) nGravActive.load();
+    nGravActive.store(0);
+    tGravEnd.store(0.0);
+    nGravStarted.store(0);
+}
+
 void updateParticlesCallback(void *param, void *msg){  
   UpdateParticlesStruct *data = (UpdateParticlesStruct *)param;
   data->dm->updateParticles(data);
@@ -1366,9 +2265,11 @@ void DataManager::updateParticlesFreeMemory(UpdateParticlesStruct *data)
 #ifdef PINNED_HOST_MEMORY
     const char* funcTagHost = "DataManager::updateParticlesFreeMemory";
     if(bufRemoteMoments != NULL)
-        hostFree(bufRemoteMoments, funcTagHost);
+        hostPoolFree(bufRemoteMoments, funcTagHost);
     if(bufRemoteParts != NULL)
-        hostFree(bufRemoteParts, funcTagHost);
+        hostPoolFree(bufRemoteParts, funcTagHost);
+    bufRemoteMoments = NULL;
+    bufRemoteParts = NULL;
 #else
     if(bufRemoteMoments != NULL)
         free(bufRemoteMoments);
@@ -1381,6 +2282,8 @@ void DataManager::updateParticlesFreeMemory(UpdateParticlesStruct *data)
     gpuFree(d_localMoments, stream, funcTag);   
     gpuFree(d_localParts, stream, funcTag);    
     gpuFree(d_localVars, stream, funcTag);     
+    if (d_activeList != nullptr)
+        gpuFree(d_activeList, stream, funcTag);
     gpuPoolFree(d_remoteMoments, stream, funcTag);
     gpuPoolFree(d_remoteParts, stream, funcTag);
 
@@ -1390,13 +2293,14 @@ void DataManager::updateParticlesFreeMemory(UpdateParticlesStruct *data)
     d_localMoments = nullptr;
     d_localParts = nullptr;
     d_localVars = nullptr;
+    d_activeList = nullptr;
     d_remoteMoments = nullptr;
     d_remoteParts = nullptr;
 
         if(data->size > 0){
 #ifdef PINNED_HOST_MEMORY
             const char* funcTag = "DataManager::updateParticlesFreeMemory";
-            hostFree(data->buf, funcTag);
+            hostPoolFree(data->buf, funcTag);
 #else
             free(data->buf);
 #endif

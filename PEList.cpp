@@ -63,6 +63,28 @@ void PEList::finishWalkCb() {
      reset();
 }
 
+/// @brief Make a pinned host buffer hold at least need bytes.  The buffer is
+/// kept for later steps; it grows with 25 % headroom.
+static void growPinned(void **buf, size_t &cap, size_t need) {
+    if (need <= cap)
+        return;
+    const char* funcTag = "PEList::growPinned";
+    if (*buf != nullptr)
+        hostFree(*buf, funcTag);
+    cap = need + need/4;
+    hostMalloc(buf, cap, funcTag);
+}
+
+PEList::~PEList() {
+    const char* funcTag = "PEList::~PEList";
+    void *bufs[] = {iListHost, missedPartsHost, missedNodesHost,
+                    bucketMarkersHost, bucketStartsHost, bucketSizesHost};
+    for (void *b : bufs)
+        if (b != nullptr)
+            hostFree(b, funcTag);
+    cudaStreamDestroy(stream);
+}
+
 /// @brief Launch the corresponding CUDA kernel, depending what type of request this was
 void PEList::launchKernel() {
     request = new CudaRequest;
@@ -91,24 +113,23 @@ void PEList::launchKernel() {
 
     request->fperiod = fperiod;
 
-    const char* funcTag = "PEList::finish";
     if (iList.size() > 0) {
-      hostMalloc((void**)&iListHost, iList.size()*sizeof(ILCell), funcTag);
+      growPinned((void**)&iListHost, iListHostCap, iList.size()*sizeof(ILCell));
       memcpy(iListHost, iList.data(),  iList.size()*sizeof(ILCell));
-      hostMalloc((void**)&bucketMarkersHost, bucketMarkers.size()*sizeof(int), funcTag);
+      growPinned((void**)&bucketMarkersHost, bucketMarkersHostCap, bucketMarkers.size()*sizeof(int));
       memcpy(bucketMarkersHost, bucketMarkers.data(), bucketMarkers.size()*sizeof(int));
-      hostMalloc((void**)&bucketStartsHost, bucketStarts.size()*sizeof(int), funcTag);
+      growPinned((void**)&bucketStartsHost, bucketStartsHostCap, bucketStarts.size()*sizeof(int));
       memcpy(bucketStartsHost, bucketStarts.data(), bucketStarts.size()*sizeof(int));
-      hostMalloc((void**)&bucketSizesHost, bucketSizes.size()*sizeof(int), funcTag);
+      growPinned((void**)&bucketSizesHost, bucketSizesHostCap, bucketSizes.size()*sizeof(int));
       memcpy(bucketSizesHost, bucketSizes.data(), bucketSizes.size()*sizeof(int));
     }
 
     if (missedParts.size() > 0) {
-      hostMalloc((void**)&missedPartsHost, missedParts.size()*sizeof(CompactPartData), funcTag);
+      growPinned((void**)&missedPartsHost, missedPartsHostCap, missedParts.size()*sizeof(CompactPartData));
       memcpy(missedPartsHost, missedParts.data(), missedParts.size()*sizeof(CompactPartData));
     }
     if (missedNodes.size() > 0) {
-      hostMalloc((void**)&missedNodesHost, missedNodes.size()*sizeof(CudaMultipoleMoments), funcTag);
+      growPinned((void**)&missedNodesHost, missedNodesHostCap, missedNodes.size()*sizeof(CudaMultipoleMoments));
       memcpy(missedNodesHost, missedNodes.data(), missedNodes.size()*sizeof(CudaMultipoleMoments));
     }
 
@@ -202,19 +223,7 @@ void PEList::sendList(TreePiece *treePiece, CudaRequest* data) {
 
 /// @brief Re-initalize data arrays and clean up callback objects at the end of the step
 void PEList::reset() {
-    const char* funcTag = "PEList::reset";
-    if (iList.size() > 0) {
-      hostFree(iListHost, funcTag);
-      hostFree(bucketMarkersHost, funcTag);
-      hostFree(bucketStartsHost, funcTag);
-      hostFree(bucketSizesHost, funcTag);
-    }
-    if (missedParts.size() > 0) {
-      hostFree(missedPartsHost, funcTag);
-    }
-    if (missedNodes.size() > 0) {
-      hostFree(missedNodesHost, funcTag);
-    }
+    // The pinned host buffers stay allocated for the next step
     iList.clear();
     missedParts.clear();
     missedNodes.clear();

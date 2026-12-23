@@ -5,6 +5,7 @@
 
 class OutputParams;
 #include "DataManager.h"
+#include "MHDVariable.h"
 
 int64_t ncGetCount(std::string typedir);
 
@@ -58,6 +59,165 @@ class OutputParams : public PUP::able
 	}
     };
 
+#ifdef HYPCOND
+/// @brief Output the conductive heat flux (also read on a restart)
+class QCondOutputParams : public OutputParams
+{
+ public:
+  virtual double dValue(GravityParticle *p){CkAssert(0); return 0.0;}
+  virtual Vector3D<double> vValue(GravityParticle *p)
+      { return (p->isGas() ? p->QCond() : Vector3D<double>(0.0));}
+  virtual void setDValue(GravityParticle *p, double val) {CkAssert(0);}
+  virtual void setVValue(GravityParticle *p, Vector3D<double> val) {
+    if(p->isGas()){
+      p->QCond() = val;
+      p->QCondPred() = val;}
+  }
+  virtual int64_t iValue(GravityParticle *p) {CkAssert(0); return 0.0;}
+  virtual void setIValue(GravityParticle *p, int64_t iValue) {CkAssert(0);}
+ public:
+  QCondOutputParams() {}
+  QCondOutputParams(std::string _fileName, int _iBinaryOut, double _dTime) {
+    bFloat = 1;
+    bVector = 1; fileName = _fileName; iBinaryOut = _iBinaryOut;
+    sTipsyExt = "QCond"; sNChilExt = "QCond";
+    dTime = _dTime;
+    iType = TYPE_GAS; }
+  PUPable_decl(QCondOutputParams);
+  QCondOutputParams(CkMigrateMessage *m) {}
+  virtual void pup(PUP::er &p) {
+    OutputParams::pup(p);//Call base class
+  }
+};
+#endif
+
+#ifdef MHD
+/// @brief Output magnetic field
+class BFieldOutputParams : public OutputParams
+{
+ public:
+  virtual double dValue(GravityParticle *p){CkAssert(0); return 0.0;}
+  /* On disk B is always the physical field, whatever variable is evolved. */
+  virtual Vector3D<double> vValue(GravityParticle *p){ return (p->isGas() ? BFromEvolved(p->B(), p->fDensity) : Vector3D<double>(0.0));}
+  virtual void setDValue(GravityParticle *p, double val) {CkAssert(0);}
+  /* Reading is deliberately unconverted: this runs straight after the ICs are
+     loaded, before fDensity exists.  Main::initSph() applies evolvedFromB()
+     once densities are known, keyed on Main::bBFieldFromFile. */
+  virtual void setVValue(GravityParticle *p, Vector3D<double> val) {
+    if(p->isGas()){
+      p->B() = val;
+      p->BPred() = p->B();}
+  }
+  virtual int64_t iValue(GravityParticle *p) {CkAssert(0); return 0.0;}
+  virtual void setIValue(GravityParticle *p, int64_t iValue) {CkAssert(0);}
+ public:
+  BFieldOutputParams() {}
+  BFieldOutputParams(std::string _fileName) { bFloat = 1; bVector = 1; fileName = _fileName;}
+  BFieldOutputParams(std::string _fileName, int _iBinaryOut, double _dTime) {
+    bFloat = 1;
+    bVector = 1; fileName = _fileName; iBinaryOut = _iBinaryOut;
+    sTipsyExt = "BField"; sNChilExt = "BField";
+    dTime = _dTime;
+    iType = TYPE_GAS; }
+  PUPable_decl(BFieldOutputParams);
+  BFieldOutputParams(CkMigrateMessage *m) {}
+  virtual void pup(PUP::er &p) {
+    OutputParams::pup(p);//Call base class
+  }
+};
+
+/// @brief Output curl of magnetic field / current density 
+class CurlBFieldOutputParams : public OutputParams
+{
+ public:
+  virtual double dValue(GravityParticle *p){CkAssert(0); return 0.0;}
+  virtual Vector3D<double> vValue(GravityParticle *p){return (p->isGas() ? p->curlB() : 0.0);}
+  virtual void setDValue(GravityParticle *p, double val) {CkAssert(0);}
+  virtual void setVValue(GravityParticle *p, Vector3D<double> val) {
+    if(p->isGas()){
+      p->curlB() = val;}
+  }
+  virtual int64_t iValue(GravityParticle *p) {CkAssert(0); return 0.0;}
+  virtual void setIValue(GravityParticle *p, int64_t iValue) {CkAssert(0);}
+ public:
+  CurlBFieldOutputParams() {}
+  CurlBFieldOutputParams(std::string _fileName) { bFloat = 1; bVector = 1; fileName = _fileName;}
+  CurlBFieldOutputParams(std::string _fileName, int _iBinaryOut, double _dTime) {
+    bFloat = 1;
+    bVector = 1; fileName = _fileName; iBinaryOut = _iBinaryOut;
+    sTipsyExt = "CurlB"; sNChilExt = "CurlB";
+    dTime = _dTime;
+    iType = TYPE_GAS; }
+  PUPable_decl(CurlBFieldOutputParams);
+  CurlBFieldOutputParams(CkMigrateMessage *m) {}
+  virtual void pup(PUP::er &p) {
+    OutputParams::pup(p);//Call base class
+  }
+};
+
+/// @brief Output divergence of magnetic field
+class DivBFieldOutputParams : public OutputParams
+{
+  virtual double dValue(GravityParticle *p)
+  {
+    return (p->isGas() ? p->divB() : 0.0);
+  }
+  virtual Vector3D<double> vValue(GravityParticle *p)
+  {CkAssert(0); return 0.0;}
+  virtual void setDValue(GravityParticle *p, double val) {
+      if(p->isGas())
+          p->divB() = val;
+      }
+  virtual int64_t iValue(GravityParticle *p) {CkAssert(0); return 0.0;}
+  virtual void setIValue(GravityParticle *p, int64_t iValue) {CkAssert(0);}
+ public:
+  DivBFieldOutputParams() {}
+  DivBFieldOutputParams(std::string _fileName) { bFloat = 1; bVector = 0; fileName = _fileName;}
+  DivBFieldOutputParams(std::string _fileName, int _iBinaryOut, double _dTime) {
+    bFloat = 1;
+    bVector = 0; fileName = _fileName; iBinaryOut = _iBinaryOut;
+    sTipsyExt = "DivB"; sNChilExt = "DivB";
+    dTime = _dTime;
+    iType = TYPE_GAS; }
+  PUPable_decl(DivBFieldOutputParams);
+  DivBFieldOutputParams(CkMigrateMessage *m) {}
+  virtual void pup(PUP::er &p) {
+    OutputParams::pup(p);//Call base class
+  }
+};
+/// @brief Output cleaning field
+class BCleanFieldOutputParams : public OutputParams
+{
+  virtual double dValue(GravityParticle *p)
+  {
+    return (p->isGas() ? p->BClean() : 0.0);
+  }
+  virtual Vector3D<double> vValue(GravityParticle *p)
+  {CkAssert(0); return 0.0;}
+  virtual void setDValue(GravityParticle *p, double val) {
+      if(p->isGas()) {
+          p->BClean() = val;
+          p->BCleanPred() = p->BClean();
+          }
+      }
+  virtual int64_t iValue(GravityParticle *p) {CkAssert(0); return 0.0;}
+  virtual void setIValue(GravityParticle *p, int64_t iValue) {CkAssert(0);}
+ public:
+  BCleanFieldOutputParams() {}
+  BCleanFieldOutputParams(std::string _fileName) { bFloat = 1; bVector = 0; fileName = _fileName;}
+  BCleanFieldOutputParams(std::string _fileName, int _iBinaryOut, double _dTime) {
+    bFloat = 1;
+    bVector = 0; fileName = _fileName; iBinaryOut = _iBinaryOut;
+    sTipsyExt = "BClean"; sNChilExt = "BClean";
+    dTime = _dTime;
+    iType = TYPE_GAS; }
+  PUPable_decl(BCleanFieldOutputParams);
+  BCleanFieldOutputParams(CkMigrateMessage *m) {}
+  virtual void pup(PUP::er &p) {
+    OutputParams::pup(p);//Call base class
+  }
+};
+#endif
 #ifdef SUPERBUBBLE
 /// @brief Output particle hot phase internal energy
 class uHotOutputParams : public OutputParams
@@ -530,7 +690,7 @@ class AlphaOutputParams : public OutputParams
 {
   virtual double dValue(GravityParticle *p)
   {
-#ifdef CULLENALPHA
+#if defined(CULLENALPHA) || defined(CORRPARTITION)
     if (p->isGas())
       return p->CullenAlpha();
     else
@@ -540,7 +700,7 @@ class AlphaOutputParams : public OutputParams
   virtual Vector3D<double> vValue(GravityParticle *p)
   {CkAssert(0); return 0.0;}
   virtual void setDValue(GravityParticle *p, double val) {
-#ifdef CULLENALPHA
+#if defined(CULLENALPHA) || defined(CORRPARTITION)
       if(p->isGas())
           p->CullenAlpha() = val;
 #endif
@@ -684,36 +844,6 @@ class MuMaxOutputParams : public OutputParams
         iType = TYPE_GAS; }
     PUPable_decl(MuMaxOutputParams);
     MuMaxOutputParams(CkMigrateMessage *m) {}
-    virtual void pup(PUP::er &p) {
-        OutputParams::pup(p);//Call base class
-	}
-    };
-
-/// @brief Output value of Balsara switch.
-class BSwOutputParams : public OutputParams
-{
-    virtual double dValue(GravityParticle *p)
-    {
-	if (TYPETest(p, TYPE_GAS))
-	    return p->BalsaraSwitch();
-	else
-	    return 0.0;
-	}
-    virtual Vector3D<double> vValue(GravityParticle *p)
-			    {CkAssert(0); return 0.0;}
-    virtual void setDValue(GravityParticle *p, double val) {p->BalsaraSwitch() = val;}
-    virtual int64_t iValue(GravityParticle *p) {CkAssert(0); return 0.0;}
-    virtual void setIValue(GravityParticle *p, int64_t iValue) {CkAssert(0);}
- public:
-    BSwOutputParams() {}
-    BSwOutputParams(std::string _fileName, int _iBinaryOut, double _dTime) {
-        bFloat = 1;
-        bVector = 0; fileName = _fileName; iBinaryOut = _iBinaryOut;
-        sTipsyExt = "BSw"; sNChilExt = "BSw";
-        dTime = _dTime;
-        iType = TYPE_GAS; }
-    PUPable_decl(BSwOutputParams);
-    BSwOutputParams(CkMigrateMessage *m) {}
     virtual void pup(PUP::er &p) {
         OutputParams::pup(p);//Call base class
 	}

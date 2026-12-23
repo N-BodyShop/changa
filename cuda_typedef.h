@@ -124,6 +124,11 @@ typedef struct CudaMultipoleMoments{
   cudatype xx, xy, xz, yy, yz;
   cudatype xxx,xyy,xxy,yyy,xxz,yyz,xyz;
   cudatype xxxx,xyyy,xxxy,yyyy,xxxz,yyyz,xxyy,xxyz,xyyz;
+  /// MultipoleMoments::trace, for the softened quadrupole
+  cudatype trace;
+  /// Smallest particle softening, negative if the softenings differ by
+  /// more than 1 % (no softened quadrupole: softQuadAccept())
+  cudatype softMinQ;
 #else
   cudatype xx, xy, xz, yy, yz, zz;
 #endif
@@ -168,6 +173,8 @@ typedef struct CudaMultipoleMoments{
     xxyy = m.mom.xxyy;
     xxyz = m.mom.xxyz;
     xyyz = m.mom.xyyz;
+    trace = m.trace;
+    softMinQ = m.softMax > 1.01*m.softMin ? -m.softMin : m.softMin;
 #endif
 
     return *this;
@@ -180,6 +187,9 @@ struct CUDATreeNode
 {
   cudatype radius;
   cudatype soft;
+#ifdef HEXADECAPOLE
+  cudatype softMinQ;
+#endif
   cudatype totalMass;
   CudaVector3D cm;
 
@@ -194,6 +204,9 @@ struct CUDABucketNode
 {
   cudatype radius;
   cudatype soft;
+#ifdef HEXADECAPOLE
+  cudatype softMinQ;
+#endif
   cudatype totalMass;
   CudaVector3D cm;
 

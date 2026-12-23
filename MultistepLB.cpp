@@ -1,8 +1,9 @@
 #include <charm++.h>
 #include "cklists.h"
+// Before MapStructures.h (using namespace std): C++17 std::byte vs liveViz byte
+#include "ParallelGravity.h"
 #include "MultistepLB.h"
 #include "TopoManager.h"
-#include "ParallelGravity.h"
 #include "Vector3D.h"
 #include <queue>
 

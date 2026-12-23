@@ -52,7 +52,7 @@ typedef struct {
   EwaldReadOnlyData *cachedData; /**< Root moment and other Ewald parameters  */
 } EwaldData; 
 
-__global__ void EwaldKernel(CompactPartData *particleCores, VariablePartData *particleVars, int nParts);
+__global__ void EwaldKernel(CompactPartData *particleCores, VariablePartData *particleVars, const int *activeList, int nParts);
 
 #endif
 

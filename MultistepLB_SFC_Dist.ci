@@ -1,0 +1,23 @@
+module MultistepLB_SFC_Dist {
+
+extern module BaseLB;
+initnode void lbinit(void);
+
+readonly CProxy_SFCDistHelper sfcDistHelperProxy;
+
+group [migratable] MultistepLB_SFC_Dist : BaseLB {
+  entry void MultistepLB_SFC_Dist(const CkLBOptions &);
+  entry void countsDone(CkReductionMsg *m);
+  entry void applyMoves();
+  entry [reductiontarget] void resumeClients();
+};
+
+nodegroup [migratable] SFCDistHelper {
+  entry SFCDistHelper();
+  entry void recordsDone(CkReductionMsg *m);
+  entry void applyPlan(const int nLocal, const int nArrive[nLocal],
+                       const int nMv, const int mv[4*nMv],
+                       const double tPlace);
+};
+
+};

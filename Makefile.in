@@ -40,7 +40,7 @@ quiet       := $(if $(filter $(VERBOSE),1),,@)
 charmc      := @CHARM_PATH@/bin/charmc $(charm_quiet)
 target      := $(build_dir)/ChaNGa
 charmrun    := charmrun
-cxx_std     := c++11
+cxx_std     := c++17
 c_std       := c99
 opt_flag    := -O3
 target_arch :=
@@ -74,6 +74,10 @@ endif
 
 # Always emit debug symbols in case of core dumps
 opt_flag += -g
+
+# Math functions need not set errno: sqrt becomes a single (vectorizable)
+# instruction. Results are unchanged; nothing reads errno after math calls.
+opt_flag += -fno-math-errno
 
 # ------- SMP -----------------------------------------------------------------
 ifeq (1,@CMK_SMP@)
@@ -111,23 +115,25 @@ cache_lib_path      := @CHARM_PATH@/tmp/libs/ck-libs/cache
 threadsafe_ht_path  := $(cache_lib_path)/threadsafe_hashtable
 
 # ------- Modules to build ----------------------------------------------------
-changa_modules := $(strip MultistepLB MultistepLB_SFC MultistepLB_notopo \
+changa_modules := $(strip MultistepLB MultistepLB_SFC MultistepLB_SFC_Dist MultistepLB_notopo \
                     MultistepNodeLB_notopo Orb3dLB Orb3dLB_notopo HierarchOrbLB)
 
 charm_modules := $(strip CkCache CkIO CkMulticast RefineLB \
                    GreedyLB RotateLB liveViz CkLoop)
 
 # ------- Helper Variables ----------------------------------------------------
-defines := $(strip @HEXADECAPOLE@ @FLAG_GDFORCE@ @FLAG_ARCH@  \
+defines := $(strip @HEXADECAPOLE@ @FLAG_GDFORCE@  \
           @FLAG_CHANGESOFT@ @FLAG_BIGKEYS@ @FLAG_DTADJUST@    \
           @FLAG_SPH_KERNEL@ @FLAG_COOLING@ @FLAG_DIFFUSION@   \
           @FLAG_FEEDBACKDIFFLIMIT@ @FLAG_CULLENALPHA@         \
           @FLAG_VSIGVISC@ @FLAG_DAMPING@ @FLAG_DIFFHARMONIC@  \
-          @FLAG_JEANSSOFTONLY@ @FLAG_FLOAT@ @FLAG_COLLISION@ \
-          @FLAG_TREE_BUILD@ $(debug_defines) @FLAG_INTERLIST@ \
-          @FLAG_NSMOOTHINNER@ @FLAG_SPLITGAS@ @FLAG_SIDMINTERACT@ \
-          @FLAG_SUPERBUBBLE@ @FLAG_SHIELDSF@ @FLAG_STOCH@ \
-          @FLAG_SMPCACHE@ $(cuda_defines) -DREDUCTION_HELPER)
+          @FLAG_JEANSSOFTONLY@ @FLAG_FLOAT@ @FLAG_COLLISION@ @FLAG_SPIN@ \
+          @FLAG_MHD@ @FLAG_MHD_BVAR@ @FLAG_TURBDRIVING@ \
+          @FLAG_BAROTROPIC@ @FLAG_ISOR@ @FLAG_RECONSTRUCTION@ @FLAG_PHYSVISC@ @FLAG_ISPH@ \
+          @FLAG_CORRPARTITION@ @FLAG_CORRPARTITION_AV@ @FLAG_ENERGYDEBUG@ @FLAG_CORRPARTITION_ENTROPY_CLEANING@ @FLAG_DRIFTDENSITY@ @FLAG_CHECKQUALITY@ @FLAG_TREE_BUILD@ $(debug_defines) @FLAG_INTERLIST@ \
+          @FLAG_NSMOOTHINNER@ @FLAG_SPLITGAS@ @FLAG_SIDMINTERACT@ @FLAG_FDM@ @FLAG_FDM_DEBUG@ \
+          @FLAG_PUSHGRAVITY@ @FLAG_SUPERBUBBLE@ @FLAG_DENSITYU@ @FLAG_HYPCOND@ @FLAG_SHIELDSF@ @FLAG_STOCH@ \
+          @FLAG_SMPCACHE@ $(cuda_defines) @FLAG_GPUCOOLING@ -DREDUCTION_HELPER)
 
 modules := $(strip -language charm++ -balancer @DEFAULT_LB@   \
             $(foreach m,$(charm_modules),-module $(m))        \
@@ -153,6 +159,7 @@ ld_flags  := $(basic_ldflags) @USER_LDFLAGS@ @LDFLAGS@ $(LDFLAGS)
 # ------- Sources -------------------------------------------------------------
 # Capture all sources except the ones for cooling
 c_srcs   := $(filter-out $(source_dir)/cooling%,$(wildcard $(source_dir)/*.c))
+c_srcs   := $(filter-out $(source_dir)/stiff%,$(c_srcs))
 cxx_srcs := $(filter-out $(source_dir)/cooling%,$(wildcard $(source_dir)/*.cpp))
 
 # Add the cooling sources (if any)
@@ -161,15 +168,19 @@ ifeq (-DCOOLING_PLANET,@FLAG_COOLING@)
 endif
 ifeq (-DCOOLING_COSMO,@FLAG_COOLING@)
   c_srcs += $(source_dir)/cooling_cosmo.c
+  c_srcs += $(source_dir)/stiff.c
 endif
 ifeq (-DCOOLING_BOLEY,@FLAG_COOLING@)
 	c_srcs += $(source_dir)/cooling_boley.c
+	c_srcs += $(source_dir)/stiff.c
 endif
 ifeq (-DCOOLING_METAL,@FLAG_COOLING@)
 	c_srcs += $(source_dir)/cooling_metal.c
+	c_srcs += $(source_dir)/stiff.c
 endif
 ifeq (-DCOOLING_MOLECULARH,@FLAG_COOLING@)
 	c_srcs += $(source_dir)/cooling_metal_H2.c
+	c_srcs += $(source_dir)/stiff.c
 endif
 ifeq (-DCOOLING_GRACKLE,@FLAG_COOLING@)
   c_srcs += $(source_dir)/cooling_grackle.c

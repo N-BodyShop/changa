@@ -261,10 +261,13 @@ void Sorter::collectORBCounts(CkReductionMsg* m){
  * @param toler Tolerance within which to have the same number of particles
  * @param cb Callback for when we are done.
  * @param decompose Are we still deciding on decomposition?
+ * @param maxRung Top rung of the big step (work weights of bWorkDD)
  */
 void Sorter::startSorting(const CkGroupID& dataManagerID,
-			  const double toler, const CkCallback& cb, bool decompose) {
+			  const double toler, const CkCallback& cb, bool decompose,
+			  int maxRung) {
 	numChares = numTreePieces;
+	ddMaxRung = maxRung;
 	dm = CProxy_DataManager(dataManagerID);
 	tolerance = toler;
 	sorted = false;
@@ -348,6 +351,10 @@ void Sorter::startSorting(const CkGroupID& dataManagerID,
 
 	if(!joinThreshold) {
 	    joinThreshold = particlesPerChare;
+	    // dWorkDDReserve: the count domains leave pieces free for work splits
+	    if (bWorkDD && dWorkDDCap > 0 && dWorkDDReserve > 0
+		&& dWorkDDReserve < 1)
+		joinThreshold = (int)(particlesPerChare / (1.0 - dWorkDDReserve));
 	    splitThreshold = (int)(joinThreshold * 1.5);
 	    }
         
@@ -393,7 +400,7 @@ void Sorter::startSorting(const CkGroupID& dataManagerID,
       keys = &keyBoundaries; 
     }
 
-    boundariesTargetProxy.evaluateBoundaries(&(*keys->begin()), keys->size(), 0, CkCallback(CkIndex_Sorter::collectEvaluations(0), thishandle));
+    boundariesTargetProxy.evaluateBoundaries(&(*keys->begin()), keys->size(), 0, ddMaxRung, CkCallback(CkIndex_Sorter::collectEvaluations(0), thishandle));
   }
 }
 
@@ -421,6 +428,84 @@ void Sorter::convertNodesToSplitters(){
   // Even if nodeKeys are not completely sorted (see getChunks),
   // by construction the left shifting will produce a sorted splitters vector
   splitters.push_back(lastPossibleKey);
+}
+
+/// Give each domain of an oct decomposition the TreePiece that held it at
+/// the last decomposition.  With piece i for the i-th domain in key order, a
+/// single domain split or merge moves every later domain to another piece,
+/// i.e. most particles to another piece and often another process, at
+/// every decomposition.  Which piece holds a domain does not change the
+/// domains or the tree.  A new domain takes a free piece of an old domain it
+/// overlaps (larger domains first), else the free piece nearest in index to
+/// the piece of the old domain it came from.
+/// The first decomposition spreads the domains evenly over the piece
+/// indices (domain i on piece i * numTreePieces / n).  The default map of the
+/// TreePiece array is a block map, and pieces without a domain never
+/// migrate, so every PE starts with a contiguous run of domains and keeps
+/// free pieces next to them.  A new domain therefore lands on or next to
+/// the PE that holds its part of the curve.  With piece i for domain i and
+/// the lowest free piece for a new one, the free pieces sat in one block on
+/// the upper PEs and every decomposition's new domains piled onto a few of
+/// them (about 2.3 x the mean load at 256 Betzy nodes), which made the load
+/// balancer re-partition and move nearly every piece each step.
+/// The domains of a decomposition are contiguous key ranges in key order,
+/// domain i from splitters[i] to splitters[i+1], so the old and new domains
+/// are matched by one merge over the two splitter lists.
+void Sorter::assignOctDomains()
+{
+    const int n = nodeKeys.size();
+    CkAssert((int)splitters.size() == n + 1);
+    CkAssert(n <= numTreePieces);
+    octChareIDs.assign(n, -1);
+    const std::vector<Key> &P = octPrevSplitters;
+    const int m = octPrevPieces.size();
+    if(m == 0) {        // first decomposition (or after a restart)
+        for(int i = 0; i < n; i++)
+            octChareIDs[i] = (int)((int64_t)i * numTreePieces / n);
+        octPrevSplitters = splitters;
+        octPrevPieces = octChareIDs;
+        return;
+    }
+    std::vector<char> used(numTreePieces, 0);
+    // unchanged domains keep their piece
+    for(int i = 0, j = 0; i < n && j < m; i++) {
+        while(j < m && P[j] < splitters[i]) j++;
+        if(j < m && P[j] == splitters[i] && P[j + 1] == splitters[i + 1]
+           && !used[octPrevPieces[j]]) {
+            octChareIDs[i] = octPrevPieces[j];
+            used[octChareIDs[i]] = 1;
+        }
+    }
+    std::vector<int> order;
+    for(int i = 0; i < n; i++)
+        if(octChareIDs[i] < 0) order.push_back(i);
+    std::stable_sort(order.begin(), order.end(),
+                     [this](int a, int b) { return binCounts[a] > binCounts[b]; });
+    for(int i : order) {
+        // first old domain overlapping domain i: the one containing its start
+        int j = std::upper_bound(P.begin(), P.begin() + m, splitters[i]) - P.begin() - 1;
+        if(j < 0) j = 0;
+        const int j0 = std::min(j, m - 1);
+        for(; j < m && P[j] < splitters[i + 1]; j++) {
+            const int p = octPrevPieces[j];
+            if(P[j + 1] > splitters[i] && !used[p]) {
+                octChareIDs[i] = p;
+                break;
+            }
+        }
+        if(octChareIDs[i] < 0) {
+            // the free piece nearest in index to the piece the domain came from
+            const int a = octPrevPieces[j0];
+            for(int d = 0; octChareIDs[i] < 0; d++) {
+                CkAssert(d < numTreePieces);
+                if(a - d >= 0 && !used[a - d]) octChareIDs[i] = a - d;
+                else if(a + d < numTreePieces && !used[a + d]) octChareIDs[i] = a + d;
+            }
+        }
+        used[octChareIDs[i]] = 1;
+    }
+    octPrevSplitters = splitters;
+    octPrevPieces = octChareIDs;
 }
 
 /**
@@ -495,6 +580,12 @@ void Sorter::collectEvaluationsOct(CkReductionMsg* m) {
   numIterations++;
   numCounts = m->getSize() / sizeof(int64_t);
   int64_t* startCounts = static_cast<int64_t *>(m->getData());
+  // bWorkDD: the bin weights follow the counts
+  int64_t* startWeights = NULL;
+  if (bWorkDD) {
+    numCounts /= 2;
+    startWeights = startCounts + numCounts;
+  }
 
   //call function which will balance the bin counts: define it in GenericTreeNode
   //make it a templated function
@@ -504,6 +595,34 @@ void Sorter::collectEvaluationsOct(CkReductionMsg* m) {
     int64_t total_particles = std::accumulate(startCounts, startCounts+numCounts, 0);
     joinThreshold = total_particles / (numTreePieces>>1);
     splitThreshold = (int) (joinThreshold * 1.5);
+  }
+
+  // The first evaluation of a decomposition covers all particles.  The
+  // first decomposition of a run has no measured work: it uses counts.
+  if (numIterations == 1) {
+    octWeighted = false;
+    if (bWorkDD && nOctDD > 0) {
+      const int64_t nTotal = std::accumulate(startCounts,
+                                             startCounts + numCounts, (int64_t)0);
+      const int64_t wTotal = std::accumulate(startWeights,
+                                             startWeights + numCounts, (int64_t)0);
+      if (nTotal > 0 && wTotal > 0) {
+        octWeighted = true;
+        const int nFloor = nWorkDDFloor > 0 ? nWorkDDFloor : CkNodeSize(0);
+        workMinSplit = 2 * nFloor * (int64_t)bucketSize;
+        if (dWorkDDCap > 0) {
+          workMaxCount = joinThreshold;
+          workJoin = (int64_t)(workFactor * dWorkDDCap * (double)wTotal
+                               / CkNumPes());
+        }
+        else {
+          workMaxCount = 2 * (int64_t)joinThreshold;
+          workJoin = (int64_t)(workFactor * (double)wTotal
+                               * joinThreshold / nTotal);
+        }
+      }
+    }
+    nOctDD++;
   }
   
   if(verbosity>=3){
@@ -526,7 +645,8 @@ void Sorter::collectEvaluationsOct(CkReductionMsg* m) {
   }
 
   double startTimer = CmiWallTimer();
-  bool histogram = refineOctSplitting(numCounts, startCounts);
+  bool histogram = refineOctSplitting(numCounts, startCounts,
+                                      octWeighted ? startWeights : NULL);
   traceUserBracketEvent(weightBalanceUE, startTimer, CmiWallTimer());
 
   //CkPrintf("refineOctSplitting nodesOpened %d took %g s\n", nodesOpened.size(), CmiWallTimer()-startTimer);
@@ -549,7 +669,7 @@ void Sorter::collectEvaluationsOct(CkReductionMsg* m) {
 #else
     CProxy_TreePiece boundariesTargetProxy = treeProxy; 
 #endif
-    boundariesTargetProxy.evaluateBoundaries(array, nodesOpened.size()*arraySize, 1<<refineLevel, CkCallback(CkIndex_Sorter::collectEvaluations(0), thishandle));
+    boundariesTargetProxy.evaluateBoundaries(array, nodesOpened.size()*arraySize, 1<<refineLevel, ddMaxRung, CkCallback(CkIndex_Sorter::collectEvaluations(0), thishandle));
     delete[] array;
   }
   else{
@@ -599,17 +719,61 @@ void Sorter::collectEvaluationsOct(CkReductionMsg* m) {
 	// the number of available TreePieces.
 	nodeKeys.clear();
 	binCounts.clear();
+	binWeights.clear();
 
-        root->combine(joinThreshold, nodeKeys, binCounts);
+	if(octWeighted)
+	    root->combineWork(workMinSplit, workMaxCount, workJoin, nodeKeys,
+			      binCounts, binWeights);
+	else
+	    root->combine(joinThreshold, nodeKeys, binCounts);
 
 	if(binCounts.size() > numTreePieces) {
-	    CkPrintf("bumping joinThreshold: %d, size: %lu\n", joinThreshold,
-		     binCounts.size());
-	    joinThreshold = (int) (1.1*joinThreshold) + 1;
+	    if(octWeighted) {
+		CkPrintf("bumping work factor: %g, size: %lu\n", workFactor,
+			 binCounts.size());
+		workFactor *= 1.1;
+		workJoin = (int64_t)(1.1*workJoin) + 1;
+		// The particle-count domains stay as long as they fit the
+		// pieces: only the work splits give way.
+		if(dWorkDDCap > 0
+		   && root->countDomains(joinThreshold) > numTreePieces) {
+		    joinThreshold = (int) (1.1*joinThreshold) + 1;
+		    workMaxCount = joinThreshold;
+		}
+	    }
+	    else {
+		CkPrintf("bumping joinThreshold: %d, size: %lu\n", joinThreshold,
+			 binCounts.size());
+		joinThreshold = (int) (1.1*joinThreshold) + 1;
+	    }
 	    }
 	}
     while(binCounts.size() > numTreePieces);
+    // The final domains are the largest nodes below joinThreshold, so later
+    // decompositions only need to open nodes that reach it.  A splitThreshold
+    // left below a raised joinThreshold opens nodes that are joined back,
+    // which costs extra histogram rounds and gives the same domains.
+    if(splitThreshold < joinThreshold - 1)
+	splitThreshold = joinThreshold - 1;
+    if(octWeighted) {
+	int64_t wMax = 0, wSum = 0;
+	uint64_t nMax = 0, nSum = 0, nMin = UINT64_MAX;
+	for(size_t i = 0; i < binCounts.size(); i++) {
+	    wMax = std::max(wMax, binWeights[i]);
+	    wSum += binWeights[i];
+	    nMax = std::max(nMax, binCounts[i]);
+	    if(binCounts[i] > 0) nMin = std::min(nMin, binCounts[i]);
+	    nSum += binCounts[i];
+	}
+	const double nDom = binCounts.size();
+	CkPrintf("Sorter: work-weighted domains: work max/mean %.2f, max/PE share %.3f, particles max/mean %.2f (min %lu, max %lu), work factor %.3f, min split %ld\n",
+		 wMax*nDom/(double)wSum, wMax*CkNumPes()/(double)wSum,
+		 nMax*nDom/(double)nSum,
+		 (unsigned long)nMin, (unsigned long)nMax, workFactor,
+		 (long)workMinSplit);
+    }
     convertNodesToSplitters();
+    assignOctDomains();
 
 #if 0
     CkPrintf("final splitters: ");
@@ -669,7 +833,7 @@ void Sorter::collectEvaluationsOct(CkReductionMsg* m) {
 
     CkPrintf(" histogramming %g sec ... \n", CmiWallTimer()-decompTime);
     
-    dm.acceptFinalKeys(&(*splitters.begin()), &(*chareIDs.begin()), &(*binCounts.begin()), splitters.size(), sortingCallback);
+    dm.acceptFinalKeys(&(*splitters.begin()), &(*octChareIDs.begin()), &(*binCounts.begin()), splitters.size(), sortingCallback);
     numIterations = 0;
     sorted = false;
     return;
@@ -707,8 +871,10 @@ int64_t OctDecompNode::buildCounts() {
   }
   else {
     nparticles = 0;
+    nweight = 0;
     for (int i = 0; i < nchildren; i++) {
       nparticles += children[i].buildCounts();
+      nweight += children[i].nweight;
     }
     return nparticles;
   }
@@ -726,6 +892,28 @@ void OctDecompNode::combine(int joinThreshold, vector<NodeKey> &finalKeys, vecto
     children[i].combine(joinThreshold, finalKeys, counts);
   }
 
+}
+
+/// The domains of a work-weighted decomposition: the largest nodes that
+/// are domains by isWorkDomain(), or below maxCount particles with a split
+/// that would leave a small domain.
+void OctDecompNode::combineWork(int64_t minSplit, int64_t maxCount,
+                                int64_t maxWeight, vector<NodeKey> &finalKeys,
+                                vector<uint64_t> &counts,
+                                vector<int64_t> &weights){
+  if(nchildren == 0 || isWorkDomain(minSplit, maxCount, maxWeight)
+     || (nparticles < maxCount && hasSmallChild(minSplit/2))){
+    finalKeys.push_back(key);
+    counts.push_back(nparticles);
+    weights.push_back(nweight);
+    deleteBeneath();
+    return;
+  }
+
+  for(int i = 0; i < nchildren; i++){
+    children[i].combineWork(minSplit, maxCount, maxWeight, finalKeys, counts,
+                            weights);
+  }
 }
 
 void OctDecompNode::deleteBeneath(){
@@ -751,6 +939,16 @@ void OctDecompNode::deleteBeneath(){
    }
  }
 
+/// Level of a node key: the root (key 1) is level 0.
+static int nodeKeyLevel(NodeKey key) {
+  int level = 0;
+  while(key > 1) {
+    key >>= 1;
+    level++;
+  }
+  return level;
+}
+
 /**
  * This function uses nodeKeys as tree holding the current status of
  * the decomposition. It modifies it to decide when it is time to join two nodes,
@@ -761,16 +959,37 @@ void OctDecompNode::deleteBeneath(){
  * refinement, "nodesOpened" will be changed to reflect this request for more data.
  * Returns true if more refinement is requested.
  */
-bool Sorter::refineOctSplitting(int n, int64_t *count) {
+bool Sorter::refineOctSplitting(int n, int64_t *count, int64_t *weight) {
 
   CkAssert(activeNodes->length() == n);
 
   nodesOpened.clear();
+  int nDeepest = 0;
 
   for(int i = 0; i < n; i++){
     OctDecompNode *parent = (*activeNodes)[i];
     parent->nparticles = count[i];
-    if(parent->nparticles > splitThreshold){
+    parent->nweight = weight ? weight[i] : 0;
+    // With weights, open exactly the nodes that cannot be domains; with
+    // the work cap, the nodes the count rule opens and the heavy ones
+    bool open;
+    if(!weight)
+      open = parent->nparticles > splitThreshold;
+    else if(dWorkDDCap > 0)
+      open = parent->nparticles > splitThreshold
+          || (parent->nparticles >= workMinSplit
+              && parent->nweight >= workJoin);
+    else
+      open = !parent->isWorkDomain(workMinSplit, workMaxCount, workJoin);
+    // The tree build makes every node at level NodeKeyBits-3 a bucket,
+    // however many particles it holds, and cannot split a domain boundary
+    // below that level (LocalTreeBuilder::work).  A node whose children
+    // would be deeper stays one domain.
+    if(open && nodeKeyLevel(parent->key) + refineLevel > NodeKeyBits-3) {
+      open = false;
+      nDeepest++;
+    }
+    if(open){
       // create a subtree of depth 'refineLevel' underneath 'parent'
       // newly created children are pushed into 'tmpActiveNodes'
       // the key of the parent is placed in 'nodesOpened' so that we 
@@ -779,6 +998,10 @@ bool Sorter::refineOctSplitting(int n, int64_t *count) {
       nodesOpened.push_back(parent->key);
     }
   }
+
+  if(nDeepest > 0)
+    CkPrintf("Sorter: %d domains at the deepest key level not split\n",
+             nDeepest);
 
   CkVec<OctDecompNode*> *save = tmpActiveNodes;
   tmpActiveNodes = activeNodes;
@@ -887,7 +1110,7 @@ void Sorter::collectEvaluationsSFC(CkReductionMsg* m) {
           boundariesTargetProxy.evaluateBoundaries(binsToSplit, CkCallback(CkIndex_Sorter::collectEvaluations(0), thishandle));
 #else
           CProxy_TreePiece boundariesTargetProxy = treeProxy;
-          boundariesTargetProxy.evaluateBoundaries(&splitters[0], splitters.size(), 0, CkCallback(CkIndex_Sorter::collectEvaluations(0), thishandle));
+          boundariesTargetProxy.evaluateBoundaries(&splitters[0], splitters.size(), 0, ddMaxRung, CkCallback(CkIndex_Sorter::collectEvaluations(0), thishandle));
 #endif
         }
 

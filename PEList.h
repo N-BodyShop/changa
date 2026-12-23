@@ -38,6 +38,16 @@ class PEList : public CBase_PEList
     int *bucketMarkersHost;
     int *bucketStartsHost;
     int *bucketSizesHost;
+    /// Capacities (bytes) of the pinned buffers above; they are kept between
+    /// steps, since cudaMallocHost/cudaFreeHost per launch cost seconds per step
+    size_t iListHostCap, missedPartsHostCap, missedNodesHostCap;
+    size_t bucketMarkersHostCap, bucketStartsHostCap, bucketSizesHostCap;
+    void initHostBuffers() {
+        iListHost = nullptr; missedPartsHost = nullptr; missedNodesHost = nullptr;
+        bucketMarkersHost = nullptr; bucketStartsHost = nullptr; bucketSizesHost = nullptr;
+        iListHostCap = missedPartsHostCap = missedNodesHostCap = 0;
+        bucketMarkersHostCap = bucketStartsHostCap = bucketSizesHostCap = 0;
+    }
 
     CudaRequest *request;
 
@@ -65,6 +75,7 @@ class PEList : public CBase_PEList
 
         finalBucketMarker = -1;
         request = nullptr;
+        initHostBuffers();
         cudaStreamCreate(&stream);
     }
     PEList(CkMigrateMessage *m) : CBase_PEList(m) {
@@ -73,9 +84,10 @@ class PEList : public CBase_PEList
 
 	finalBucketMarker = -1;
 	request = nullptr;
+	initHostBuffers();
 	cudaStreamCreate(&stream);
     }
-    ~PEList() { cudaStreamDestroy(stream); }
+    ~PEList();
     void pup(PUP::er &p) {
         CBase_PEList::pup(p);
 

@@ -12,6 +12,7 @@ __global__ void gpuLocalTreeWalk(
     CudaMultipoleMoments* moments,
     CompactPartData *particleCores,
     VariablePartData *particleVars,
+    const int *activeList,
     int firstParticle,
     int lastParticle,
     int rootIdx,
@@ -20,7 +21,8 @@ __global__ void gpuLocalTreeWalk(
     int nReplicas,
     cudatype fperiod,
     cudatype fperiodY,
-    cudatype fperiodZ);
+    cudatype fperiodZ,
+    cudatype softQuadFrac);
 #endif //GPU_LOCAL_TREE_WALK
 
 __global__ void nodeGravityComputation(

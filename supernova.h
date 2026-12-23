@@ -1,12 +1,40 @@
 #ifndef SUPERNOVA_HINCLUDED
 #define SUPERNOVA_HINCLUDED
 
+#include <atomic>
+#include <memory>
+#include <stdint.h>
 #include "starlifetime.h"
 #include "imf.h"
 #include "rand.h"
 
 class SFEvent;
 class FBEffects;
+
+/// @brief Results of SN::NSNIa shared by the PEs of a process.
+///
+/// Star particles that formed at the same time with the same metallicity,
+/// or with metallicities beyond the same limit of the stellar lifetime fit,
+/// have the same range of dying masses, so the same SNIa integral.  NSNIa
+/// is a pure function of its two mass limits: a stored result is the double
+/// the integration returns.  Each slot is a sequence lock, so lookups and
+/// stores may run concurrently; a slot that is being written reads as a
+/// miss.  A store replaces the slot's entry.
+class NSNIaMemo
+{
+    struct Slot {
+        std::atomic<uint32_t> seq;      ///< odd while being written
+        std::atomic<uint64_t> m1, m2;   ///< bits of the mass limits
+        std::atomic<uint64_t> n;        ///< bits of the result
+    };
+    static const int nLog2Slots = 19;
+    std::unique_ptr<Slot[]> slots;
+    static uint64_t index(uint64_t m1, uint64_t m2);
+ public:
+    NSNIaMemo() : slots(new Slot[1 << nLog2Slots]()) {}
+    bool find(double dMassT1, double dMassT2, double &dN) const;
+    void store(double dMassT1, double dMassT2, double dN);
+};
 
 /// Methods for calculating the number and feedback effects of supernova.
 class SN 
@@ -42,8 +70,10 @@ class SN
 				   range that go SNIa  (van den Bergh
 				   & McClure, ApJ 425, 205, 1994) */
     IMF *imf;
+    NSNIaMemo *memo;            /* results of NSNIa shared by the process,
+                                   or NULL */
 
-    SN() {
+    SN() : memo(NULL) {
 	/* parameters for AGORA feedback
 	   These are specified in paper 4, dataset 2 */
         AGORAsnTime = 5.e6;
@@ -83,10 +113,11 @@ class SN
                            FBEffects *fbEffects) const;
     void CalcSNIIFeedback(SFEvent *sfEvent,
                           double dTime, double dDelta, 
+                          double dMStarMin, double dMStarMax, double dMtot,
                           FBEffects *fbEffects,
                           Rand& rndGen) const;
-    void CalcSNIaFeedback(SFEvent *sfEvent,double dTime, 
-                          double dDelta, FBEffects *fbEffects) const;
+    void CalcSNIaFeedback(SFEvent *sfEvent, double dMinMass, double dMaxMass,
+                          double dTotalMass, FBEffects *fbEffects) const;
     double NSNIa (double dMassT1, double dMassT2) const;
     friend double dMSIMFSec(const SN *sn, double dMass2);
     void pup(PUP::er& p) {

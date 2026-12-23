@@ -26,6 +26,12 @@ class IMF : public PUP::able {
 	@param mass in solar masses.
      */
     virtual double returnimf(double mass) const = 0;
+    /** @brief Integral of mass^q*returnimf(mass) over mass from lo to hi
+	(solar masses), in closed form; negative when this IMF has none
+	there, and the caller integrates numerically. */
+    virtual double IntMassPow(double q, double lo, double hi) const {
+	return -1.0;
+	}
     /** @brief Charm++ requirement for passing polymorphic objects. */
     PUPable_abstract(IMF);
     /** @brief Charm++ migrate constructor */
@@ -90,6 +96,7 @@ class MillerScalo : public IMF {
     /** @brief Charm++ migration constructor */
     MillerScalo(CkMigrateMessage *m) : IMF(m) {}
     virtual double returnimf(double mass) const;
+    virtual double IntMassPow(double q, double lo, double hi) const;
     virtual double CumNumber(double mass);
     virtual double CumMass(double mass);
     virtual double CumNumberStoch(double mass, double lownorm, double *hmstars, double cutmass);
@@ -128,6 +135,7 @@ class Kroupa93 : public IMF {
     /** @brief Charm++ migration constructor */
     Kroupa93(CkMigrateMessage *m) : IMF(m) {}
     virtual double returnimf(double mass) const;
+    virtual double IntMassPow(double q, double lo, double hi) const;
     virtual double CumNumber(double mass);
     virtual double CumMass(double mass);
     virtual double CumNumberStoch(double mass, double lownorm, double *hmstars, double cutmass);
@@ -172,6 +180,7 @@ class Kroupa01 : public IMF {
     /** @brief Charm++ migration constructor */
     Kroupa01(CkMigrateMessage *m) : IMF(m) {}
     virtual double returnimf(double mass) const;
+    virtual double IntMassPow(double q, double lo, double hi) const;
     virtual double CumNumber(double mass);
     virtual double CumMass(double mass);
     virtual double CumNumberStoch(double mass, double lownorm, double *hmstars, double cutmass);
@@ -209,6 +218,7 @@ class Chabrier : public IMF {
 	mmax=100.0;
 	}
     virtual double returnimf(double mass) const;
+    virtual double IntMassPow(double q, double lo, double hi) const;
     virtual double CumNumber(double mass);
     virtual double CumMass(double mass);
     virtual double CumNumberStoch(double mass, double lownorm, double *hmstars, double cutmass);

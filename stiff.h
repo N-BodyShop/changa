@@ -1,6 +1,14 @@
 #ifndef STIFF_HINCLUDED
 #define STIFF_HINCLUDED
 
+/* Functions that the GPU cooling (CUDACOOL) also compiles for the device,
+ * in CoolGPU.cu */
+#if defined(CUDACOOL) && defined(__CUDACC__)
+#define CUDA_DH __host__ __device__
+#else
+#define CUDA_DH
+#endif
+
 /** @brief Context for stiff integration
 */
 typedef struct StiffContextStructure {
@@ -20,6 +28,7 @@ typedef struct StiffContextStructure {
     double *rtau;		/* ratio of timestep to timescale */
     double *ys;			/* initial y for individual timesteps */
     double *qs;			/* initial production rate */
+    double *ds;                 /* initial loss rate for event-step retries */
     double *rtaus;		/* initial rtau */
     double *scrarray;
     void *Data; /* Pointer to fixed data used by derivs */
@@ -45,6 +54,21 @@ void StiffFinalize( STIFF *s );
 void StiffStep(STIFF *s, double y[], double tstart, double htry) ;
 void StiffSetYMin(STIFF *s, const double *ymin);
 
+/* Optional accepted-event integration. event(y,Data) is positive before
+ * the boundary. A crossing is approached with error-checked substeps;
+ * elapsed is the time actually integrated, never a tentative predictor.
+ * Initial boundary states moving into the positive region are allowed.
+ * The original StiffStep interface retains its legacy floor behavior.
+ */
+typedef struct {
+    double elapsed;
+    int stopped;
+    int nAccepted, nRejected, nEval;
+} STIFF_RESULT;
+void StiffStepUntil(STIFF *s, double y[], double tstart, double dt,
+                    double (*event)(const double [], void *),
+                    double eventTolerance, STIFF_RESULT *result);
+
 #ifndef TESTCHEMEQ
 /* 
  * Root Finder Header
@@ -55,4 +79,3 @@ double RootFind(double (*func)(void *Data, double), void *Data,
 
 #endif
 #endif
-

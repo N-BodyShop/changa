@@ -66,21 +66,16 @@ void SN::CalcAGORAFeedback(SFEvent *sfEvent, double dTime, double dDelta, FBEffe
 void SN::CalcSNIIFeedback(SFEvent *sfEvent,
                           double dTime, /* current time in years */
                           double dDelta, /* length of timestep (years) */
+                          double dMStarMin, /* mass of stars dying at the end of the step */
+                          double dMStarMax, /* mass of stars dying at its start */
+                          double dMtot, /* imf->CumMass(0.0): total mass in stars integrated over IMF */
                           FBEffects *fbEffects,
                           Rand& rndGen) const
 {
     double dMSNTypeII, dNSNTypeII, dMeanMStar;
-    /* stellar lifetimes corresponding to beginning and end of 
+    /* stellar lifetime corresponding to the beginning of the
        current timestep with respect to starbirth time in yrs */
     double dStarLtimeMin = dTime - sfEvent->dTimeForm; 
-    double dStarLtimeMax = dStarLtimeMin + dDelta;
-    
-    /* masses corresponding to these stellar lifetimes in solar masses */
-    double dMStarMin = pdva.StarMass(dStarLtimeMax, sfEvent->dMetals); 
-    double dMStarMax = pdva.StarMass(dStarLtimeMin, sfEvent->dMetals); 
-
-    double dMtot;
-    if(!bUseStoch) dMtot = imf->CumMass(0.0); /* total mass in stars integrated over IMF */
 
     /* Quantize feedback */
     if (iNSNIIQuantum && dMStarMin > dMSNIImax && dStarLtimeMin){
@@ -218,23 +213,11 @@ void SN::CalcSNIIFeedback(SFEvent *sfEvent,
     }
 
 void SN::CalcSNIaFeedback(SFEvent *sfEvent,
-			double dTime, /* current time in years */
-			double dDelta, /* length of timestep (years) */
+			double dMinMass, /* mass of stars dying at the end of the step */
+			double dMaxMass, /* mass of stars dying at its start */
+			double dTotalMass, /* imf->CumMass(0.0): total mass in stars integrated over IMF */
 			FBEffects *fbEffects) const
 {
-    /* stellar lifetimes corresponding to beginning and end of 
-     * current timestep with respect to starbirth time in yrs */
-    double dMinLifetime = dTime - sfEvent->dTimeForm; 
-    double dMaxLifetime = dMinLifetime + dDelta;
-    
-
-    double dMinMass = pdva.StarMass(dMaxLifetime, sfEvent->dMetals); 
-    double dMaxMass = pdva.StarMass(dMinLifetime, sfEvent->dMetals); 
-
-    
-    double dTotalMass;
-    if(!bUseStoch) dTotalMass = imf->CumMass(0.0); /* total mass in stars integrated over IMF */
-    
     if (dMinMass < dMBmax/2.) {
 	double dMStarMinIa = dMinMass; 
 	double dMStarMaxIa = min (dMBmax/2., dMaxMass); 

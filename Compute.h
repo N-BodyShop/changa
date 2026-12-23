@@ -75,6 +75,11 @@ class Compute{
   virtual void finishNodeProcessEvent(TreePiece *owner, State *state) {}
   /// Allow book-keeping of a cache miss.
   virtual void nodeMissedEvent(int reqID, int chunk, State *state, TreePiece *tp) {}
+  /// @brief The walk needs a child that is not in the cache.  Return true
+  /// if the Compute takes the child over instead of the walk requesting it:
+  /// a walk shared with another PE of the process must not use the caches.
+  virtual bool deferMissingChild(GenericTreeNode *parent, int which,
+                                 int chunk, int reqID) { return false; }
   /// Allow book-keeping of a cache receive event.
   virtual void nodeRecvdEvent(TreePiece *owner, int chunk, State *state, int bucket){}
   /// Allow book-keeping of a cache receive event.
@@ -96,8 +101,6 @@ class Compute{
   virtual State *getNewState();
   virtual void freeState(State *state);
 };
-
-#include "SSEdefs.h"
 
 ///
 /// @brief Class to compute gravity using a "bucket walk".
