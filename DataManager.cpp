@@ -279,7 +279,10 @@ void DataManager::startNodeShuffle(CkReductionMsg *msg) {
     outShuffleBufs.clear();
     return;
   }
-  for(size_t i = 0; i < shufflePieces.size(); i++)
+  // Once the last message is sent, the pieces may finish and clear
+  // shufflePieces, so the loop bound must not be read from it.
+  const size_t nPieces = shufflePieces.size();
+  for(size_t i = 0; i < nPieces; i++)
     treePieces[shufflePieces[i]->thisIndex].fillNodeShuffle();
 }
 
@@ -405,8 +408,11 @@ void DataManager::acceptNodeShuffle(int srcNode, int iSplit, int nBins, ShuffleB
 /// @brief Hand every bin of a received (or local) node buffer to its
 /// destination TreePiece.
 void DataManager::deliverNodeShuffle(NodeShuffleBuf *buf) {
-  buf->nPending = buf->nBins;
-  for(int i = 0; i < buf->nBins; i++) {
+  // Once the last bin is sent, other PEs may consume every bin and
+  // delete buf, so the loop bound must not be read from it.
+  const int nBins = buf->nBins;
+  buf->nPending = nBins;
+  for(int i = 0; i < nBins; i++) {
     treePieces[buf->bins[i].destPiece].acceptNodeShuffleBin((intptr_t)buf, i);
   }
 }
