@@ -6762,12 +6762,12 @@ void TreePiece::updateBucketState(int start, int end, int n, int chunk, State *s
        CkPrintf("[%d] bucket %d numAddReq: %d,%d\n", thisIndex, i, sRemoteGravityState->counterArrays[0][i], sLocalGravityState->counterArrays[0][i]);
 #endif
 
-   // updatebucketstate is only called after we have finished
-   // with received nodes/particles (i.e. after stateReady in
-   // either case.) therefore, some work requests must already
-   // have been issued before it was invoked, so there will
-   // be a finishBucket call afterwards to ensure progress.
-   if (bUseCpu) finishBucket(i);
+       // updatebucketstate is only called after we have finished
+       // with received nodes/particles (i.e. after stateReady in
+       // either case.) therefore, some work requests must already
+       // have been issued before it was invoked, so there will
+       // be a finishBucket call afterwards to ensure progress.
+       finishBucket(i);
     }
   }
   state->counterArrays[1][chunk] -= n;
