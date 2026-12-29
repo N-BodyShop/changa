@@ -1065,6 +1065,8 @@ void DataManager::donePrefetch(int chunk){
 #ifdef HAPI_TRACE
     double starttime = CmiWallTimer();
 #endif
+    if(chunk == 0)
+        cachedPartsOnGpu.clear();
     currentChunkBuffers = serializeRemoteChunk(root);
 #ifdef HAPI_TRACE
     traceUserBracketEvent(CUDA_SER_TREE, starttime, CmiWallTimer());
