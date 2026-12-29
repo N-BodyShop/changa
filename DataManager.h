@@ -12,6 +12,8 @@
 #include <atomic>
 #include <string>
 #include "GenericTreeNode.h"
+#include "NodeShuffle.h"
+struct NodeShuffleBuf;
 #include "ParallelGravity.decl.h"
 #include "lymanwerner.h"
 
@@ -92,6 +94,28 @@ protected:
 	/// A list of roots of the TreePieces in this node
 	// holds chare array indices of registered treepieces
 	CkVec<TreePieceDescriptor> registeredTreePieces;
+
+	/// @name Node-aggregated particle exchange (bNodeShuffle)
+	//@{
+	/// Lock for the counters below and for NodeShuffleBuf::nPending
+	CmiNodeLock lockShuffle;
+	/// Local TreePieces with particles to send, registered in
+	/// TreePiece::unshuffleParticles
+	std::vector<TreePiece *> shufflePieces;
+	/// Outgoing buffers: one per destination node with data, more when
+	/// it exceeds NODE_SHUFFLE_MAX_BYTES (indexed by ShuffleBin::iBuf)
+	std::vector<NodeShuffleBuf *> outShuffleBufs;
+	/// Zero-copy sends whose completion callbacks are outstanding
+	std::vector<NodeShuffleBuf *> sentShuffleBufs;
+	/// Zero-copy receives posted but not yet delivered, by tag
+	/// (source node and split)
+	std::map<int, NodeShuffleBuf *> postedShuffleBufs;
+	/// Local pieces that have not yet copied their bins into
+	/// outShuffleMsgs
+	int nShuffleFillPending;
+	/// Node of every TreePiece, from the reduction that starts the exchange
+	std::vector<int> nodeOfPiece;
+	//@}
 #ifdef CUDA
         /// @brief counter for the number of tree nodes that are
         /// replicated by TreePieces that share the same address space.
@@ -347,6 +371,19 @@ public:
     void notifyPresence(Tree::GenericTreeNode *root, TreePiece *treePiece);
     void clearRegisteredPieces(const CkCallback& cb);
     void combineLocalTrees(CkReductionMsg *msg);
+    void registerShuffle(TreePiece *tp);
+    void startNodeShuffle(CkReductionMsg *msg);
+    void nodeShuffleFillDone();
+    void acceptNodeShuffle(int srcNode, int iSplit, int nBins, ShuffleBin *bins,
+        int nLoads, double *loads, unsigned int *parts,
+        int nPart, int nGas, int nStar, int nBytes, char *data,
+        CkNcpyBufferPost *ncpyPost);
+    void acceptNodeShuffle(int srcNode, int iSplit, int nBins, ShuffleBin *bins,
+        int nLoads, double *loads, unsigned int *parts,
+        int nPart, int nGas, int nStar, int nBytes, char *data);
+    void nodeShuffleSent(CkDataMsg *msg);
+    void deliverNodeShuffle(NodeShuffleBuf *buf);
+    void releaseNodeShuffle(NodeShuffleBuf *buf);
     void getChunks(int &num, Tree::NodeKey *&roots);
     inline Tree::GenericTreeNode *chunkRootToNode(const Tree::NodeKey k) {
       NodeLookupType::iterator iter = chunkRootTable.find(k);
