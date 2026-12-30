@@ -38,6 +38,13 @@ void DataManager::init() {
 #ifdef CUDACOOL
   numActiveGasParts = 0;
   Cool_nv = COOL_NV;
+  // Set by coolDataToGPU(); ~DataManager frees them, so they must be
+  // null if that never runs (e.g. cooling off).
+  d_Cool = nullptr;
+  d_Rates_T = nullptr;
+  d_Uvspectrum = nullptr;
+  d_MetalCoolln = nullptr;
+  d_MetalHeatln = nullptr;
 #endif
   // Initialize host memory pool (per OS process)
   hostPoolInit();
