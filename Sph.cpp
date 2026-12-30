@@ -234,6 +234,7 @@ TreePiece::initCoolingData(const CkCallback& cb)
 #ifndef COOLING_NONE
     bGasCooling = 1;
     dm = (DataManager*)CkLocalNodeBranch(dataManagerID);
+    CoolData = CoolDerivsInit(dm->Cool, COOL_NV);
 #endif // COOLING_NONE
     contribute(cb);
     }
@@ -1022,7 +1023,6 @@ void TreePiece::updateuDot(int activeRung,
 		COOLPARTICLE cp = p->CoolParticle();
 		double r[3];  // For conversion to C
 		p->position.array_form(r);
-		clDerivsData *CoolData = CoolDerivsInit(dm->Cool, COOL_NV);
         CkAssert(p->u() < LIGHTSPEED*LIGHTSPEED/dm->Cool->dErgPerGmUnit);
         CkAssert(p->uPred() < LIGHTSPEED*LIGHTSPEED/dm->Cool->dErgPerGmUnit);
         /* The gas needs a minimum energy to prevent the
@@ -1169,6 +1169,9 @@ void TreePiece::updateuDot(int activeRung,
 					ExternalHeating, fDensity, p->fMetals(), r,
 					dtUse, yInt);
 #endif /*COOLING_MOLECULARH*/
+		    // sendData() copies CoolData, its STIFF and ymin by
+		    // value, so this TreePiece's CoolData can be reused
+		    // for the next particle.
 		    CoolRequest cReq;
 		    cReq.coolData = CoolData;
 		    cReq.y = yInt;
@@ -1179,7 +1182,6 @@ void TreePiece::updateuDot(int activeRung,
 		    vEcgs.push_back(Ecgs);
 		    }
 #endif /*CUDACOOL*/
-		CoolDerivsFinalize(CoolData);
 
 		// These quantities are needed in finishuDot(), so save them
 		myPartIdx.push_back(i);
