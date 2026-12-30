@@ -94,6 +94,8 @@ COOL *CoolInit( )
   cl->RT = NULL;
   cl->MetalCoolln = NULL; 
   cl->MetalHeatln = NULL; 
+  cl->MetalCoollnFlat = NULL;
+  cl->MetalHeatlnFlat = NULL;
 
   cl->nTableRead = 0; /* Internal Tables read from Files */
 
@@ -1008,6 +1010,35 @@ CUDA_DH void clRateMetalTable(COOL *cl, RATE *Rate, double T, double rho, double
   inHlog = xnHlog;
   if (inHlog == cl->nnHMetalTable - 1) inHlog = cl->nnHMetalTable - 2; /*CC; To prevent running over the table.  Should not be used*/
   
+#ifdef __CUDA_ARCH__
+  /* On the device the metal tables are stored flattened as
+     [nz][nnH][nT]; see DataManager::coolDataToGPU(). */
+  {
+    const float *tc = cl->MetalCoollnFlat;
+    const float *th = cl->MetalHeatlnFlat;
+    const int nnH = cl->nnHMetalTable;
+    const int nT = cl->nTMetalTable;
+#define METAL_IDX(i, j, k) (((i)*nnH + (j))*nT + (k))
+    Cool000 = tc[METAL_IDX(iz, inHlog, iTlog)];
+    Cool001 = tc[METAL_IDX(iz, inHlog, iTlog+1)];
+    Cool010 = tc[METAL_IDX(iz, inHlog+1, iTlog)];
+    Cool011 = tc[METAL_IDX(iz, inHlog+1, iTlog+1)];
+    Cool100 = tc[METAL_IDX(iz+1, inHlog, iTlog)];
+    Cool101 = tc[METAL_IDX(iz+1, inHlog, iTlog+1)];
+    Cool110 = tc[METAL_IDX(iz+1, inHlog+1, iTlog)];
+    Cool111 = tc[METAL_IDX(iz+1, inHlog+1, iTlog+1)];
+
+    Heat000 = th[METAL_IDX(iz, inHlog, iTlog)];
+    Heat001 = th[METAL_IDX(iz, inHlog, iTlog+1)];
+    Heat010 = th[METAL_IDX(iz, inHlog+1, iTlog)];
+    Heat011 = th[METAL_IDX(iz, inHlog+1, iTlog+1)];
+    Heat100 = th[METAL_IDX(iz+1, inHlog, iTlog)];
+    Heat101 = th[METAL_IDX(iz+1, inHlog, iTlog+1)];
+    Heat110 = th[METAL_IDX(iz+1, inHlog+1, iTlog)];
+    Heat111 = th[METAL_IDX(iz+1, inHlog+1, iTlog+1)];
+#undef METAL_IDX
+  }
+#else
   Cool000 = cl->MetalCoolln[iz][inHlog][iTlog];
   Cool001 = cl->MetalCoolln[iz][inHlog][iTlog+1];
   Cool010 = cl->MetalCoolln[iz][inHlog+1][iTlog];
@@ -1025,6 +1056,7 @@ CUDA_DH void clRateMetalTable(COOL *cl, RATE *Rate, double T, double rho, double
   Heat101 = cl->MetalHeatln[iz+1][inHlog][iTlog+1];
   Heat110 = cl->MetalHeatln[iz+1][inHlog+1][iTlog];
   Heat111 = cl->MetalHeatln[iz+1][inHlog+1][iTlog+1];
+#endif
 
   xz = xz - iz; 
   wz1 = xz; 

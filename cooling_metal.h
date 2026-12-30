@@ -176,6 +176,10 @@ typedef struct CoolingPKDStruct {
   double      rDeltaz;
   float       ***MetalCoolln;
   float       ***MetalHeatln;  
+  /* Device copies of the metal tables, flattened as [nz][nnH][nT].
+     Only set in the COOL struct copied to the GPU. */
+  float       *MetalCoollnFlat;
+  float       *MetalHeatlnFlat;
   
   int        nTableRead; /* number of Tables read from files */
 

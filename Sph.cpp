@@ -186,8 +186,13 @@ void DataManager::coolDataToGPU(const CkCallback& cb) {
     cudaChk(cudaMemcpy(d_MetalCoolln, coolBuf, tableSize, cudaMemcpyHostToDevice));
     cudaChk(cudaMemcpy(d_MetalHeatln, heatBuf, tableSize, cudaMemcpyHostToDevice));
 
-    h_Cool.MetalCoolln = (float*** )d_MetalCoolln;
-    h_Cool.MetalHeatln = (float*** )d_MetalHeatln;
+    // The device indexes the flat tables directly (see clRateMetalTable).
+    // Null the 3-D pointers so nothing on the device can dereference
+    // the host pointer arrays.
+    h_Cool.MetalCoollnFlat = d_MetalCoolln;
+    h_Cool.MetalHeatlnFlat = d_MetalHeatln;
+    h_Cool.MetalCoolln = NULL;
+    h_Cool.MetalHeatln = NULL;
 
     free(coolBuf);
     free(heatBuf);
