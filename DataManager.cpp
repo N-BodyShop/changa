@@ -60,17 +60,6 @@ void DataManager::init() {
   nHostPoolMinCapacityPerBucketMB = 50; // Default minimum per bucket
   bHostPoolDebug = 0; // Default disabled
 
-  // Init device memory pool
-  int dev = 0;
-  cudaGetDevice(&dev);
-
-  cudaMemPool_t pool = nullptr;
-  cudaDeviceGetDefaultMemPool(&pool, dev);
-
-  // Set threshold to maximum to keep memory cached
-  unsigned long long threshold = ~0ull;
-  cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
-
   d_localMoments = nullptr;
   d_localParts = nullptr;
   d_localVars = nullptr;

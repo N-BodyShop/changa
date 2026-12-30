@@ -29,21 +29,21 @@ void PECool::finish(TreePiece *treePiece) {
     int nv = stiff[0].nv;
     const char* funcTag = "PECool::finish";
 
-    cudaChk(gpuMalloc(&d_CoolData, numParts*sizeof(clDerivsData), stream, funcTag));
-    cudaChk(gpuMalloc(&d_Stiff, numParts*sizeof(STIFF), stream, funcTag));
-    cudaChk(gpuMalloc(&d_dtg, numParts*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_CoolData, numParts*sizeof(clDerivsData), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_Stiff, numParts*sizeof(STIFF), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_dtg, numParts*sizeof(double), stream, funcTag));
 
-    cudaChk(gpuMalloc(&d_y, numParts*nv*sizeof(double), stream, funcTag));
-    cudaChk(gpuMalloc(&d_ymin, numParts*nv*sizeof(double), stream, funcTag));
-    cudaChk(gpuMalloc(&d_y0, numParts*nv*sizeof(double), stream, funcTag));
-    cudaChk(gpuMalloc(&d_y1, numParts*nv*sizeof(double), stream, funcTag));
-    cudaChk(gpuMalloc(&d_q, numParts*nv*sizeof(double), stream, funcTag));
-    cudaChk(gpuMalloc(&d_d, numParts*nv*sizeof(double), stream, funcTag));
-    cudaChk(gpuMalloc(&d_rtau, numParts*nv*sizeof(double), stream, funcTag));
-    cudaChk(gpuMalloc(&d_ys, numParts*nv*sizeof(double), stream, funcTag));
-    cudaChk(gpuMalloc(&d_qs, numParts*nv*sizeof(double), stream, funcTag));
-    cudaChk(gpuMalloc(&d_rtaus, numParts*nv*sizeof(double), stream, funcTag));
-    cudaChk(gpuMalloc(&d_scrarray, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_y, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_ymin, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_y0, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_y1, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_q, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_d, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_rtau, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_ys, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_qs, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_rtaus, numParts*nv*sizeof(double), stream, funcTag));
+    cudaChk(gpuPoolMalloc(&d_scrarray, numParts*nv*sizeof(double), stream, funcTag));
 
     // Deep copy each IntegratorContext
     for (int i = 0; i < numParts; i++) {
@@ -120,21 +120,21 @@ void PECool::reset() {
       }
       if (!coolData.empty()) {
         const char* funcTag = "PECool::reset";
-        cudaChk(gpuFree(d_CoolData, stream, funcTag));
-        cudaChk(gpuFree(d_Stiff, stream, funcTag));
-        cudaChk(gpuFree(d_dtg, stream, funcTag));
+        cudaChk(gpuPoolFree(d_CoolData, stream, funcTag));
+        cudaChk(gpuPoolFree(d_Stiff, stream, funcTag));
+        cudaChk(gpuPoolFree(d_dtg, stream, funcTag));
 
-        cudaChk(gpuFree(d_y, stream, funcTag));
-        cudaChk(gpuFree(d_ymin, stream, funcTag));
-        cudaChk(gpuFree(d_y0, stream, funcTag));
-        cudaChk(gpuFree(d_y1, stream, funcTag));
-        cudaChk(gpuFree(d_q, stream, funcTag));
-        cudaChk(gpuFree(d_d, stream, funcTag));
-        cudaChk(gpuFree(d_rtau, stream, funcTag));
-        cudaChk(gpuFree(d_ys, stream, funcTag));
-        cudaChk(gpuFree(d_qs, stream, funcTag));
-        cudaChk(gpuFree(d_rtaus, stream, funcTag));
-        cudaChk(gpuFree(d_scrarray, stream, funcTag));
+        cudaChk(gpuPoolFree(d_y, stream, funcTag));
+        cudaChk(gpuPoolFree(d_ymin, stream, funcTag));
+        cudaChk(gpuPoolFree(d_y0, stream, funcTag));
+        cudaChk(gpuPoolFree(d_y1, stream, funcTag));
+        cudaChk(gpuPoolFree(d_q, stream, funcTag));
+        cudaChk(gpuPoolFree(d_d, stream, funcTag));
+        cudaChk(gpuPoolFree(d_rtau, stream, funcTag));
+        cudaChk(gpuPoolFree(d_ys, stream, funcTag));
+        cudaChk(gpuPoolFree(d_qs, stream, funcTag));
+        cudaChk(gpuPoolFree(d_rtaus, stream, funcTag));
+        cudaChk(gpuPoolFree(d_scrarray, stream, funcTag));
       }
       coolData.clear();
       stiff.clear();
