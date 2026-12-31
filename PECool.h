@@ -25,7 +25,7 @@ class PECool : public CBase_PECool
   /// before clearing PE-level data
   int treePiecesDone;
 
-  // vectors for host data
+  // vectors for host data, accumulated by sendData()
   vector<clDerivsData> coolData;
   vector<STIFF> stiff;
   vector<double> yMin;
@@ -49,17 +49,26 @@ class PECool : public CBase_PECool
   double *d_rtaus;
   double *d_scrarray;
 
+  /// Pinned host block holding the above vectors during the GPU solve.
+  /// Pageable memory would make the device-to-host copies block the PE.
+  char *h_staging;
+  /// Results in h_staging, read by finishuDot()
+  clDerivsData *h_coolData;
+  double *h_yInt;
+
   cudaStream_t stream;
   CkCallback *finishCb;
 
 public:
-  PECool() { finishCb=nullptr; treePiecesDone=0; cudaStreamCreate(&stream); }
+  PECool() { finishCb=nullptr; treePiecesDone=0;
+      h_staging=nullptr; h_coolData=nullptr; h_yInt=nullptr;
+      cudaStreamCreate(&stream); }
   PECool(CkMigrateMessage *m) : CBase_PECool(m) {}
   ~PECool() { cudaStreamDestroy(stream); }
   void pup(PUP::er &p) {}
 
-  clDerivsData* getCoolData() { return coolData.data(); }
-  double* getYInt() { return yInt.data(); }
+  clDerivsData* getCoolData() { return h_coolData; }
+  double* getYInt() { return h_yInt; }
 
   void finish(TreePiece *treePiece);
   void finishIntegrateCb();

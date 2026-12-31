@@ -1,6 +1,13 @@
 #ifdef CUDACOOL
+#include <cstring>
 #include "PECool.h"
 #include "HostCUDA.h"
+
+/// Round up to keep each section of the pinned staging block aligned
+static inline size_t stagingAlign(size_t n) {
+    const size_t a = 64;
+    return (n + a - 1) & ~(a - 1);
+}
 
 /// @brief Each TreePiece on this PE checks in once it completes updateuDot
 ///        Once all TreePieces are done, copy the particle cooling data to
@@ -63,17 +70,45 @@ void PECool::finish(TreePiece *treePiece) {
 	stiff[i].Data = &d_CoolData[i];
     }
 
-    cudaChk(cudaMemcpyAsync(d_CoolData, coolData.data(), numParts*sizeof(clDerivsData), cudaMemcpyHostToDevice, stream));
-    cudaChk(cudaMemcpyAsync(d_Stiff, stiff.data(), sizeof(STIFF)*numParts, cudaMemcpyHostToDevice, stream));
-    cudaChk(cudaMemcpyAsync(d_ymin, yMin.data(), numParts*nv*sizeof(double), cudaMemcpyHostToDevice, stream));
-    cudaChk(cudaMemcpyAsync(d_y, yInt.data(), numParts*nv*sizeof(double), cudaMemcpyHostToDevice, stream));
-    cudaChk(cudaMemcpyAsync(d_dtg, dtg.data(), dtg.size()*sizeof(double), cudaMemcpyHostToDevice, stream));
+    // Stage everything in one pinned host block so the copies are
+    // truly asynchronous. With pageable memory, the device-to-host
+    // copies block this PE until the kernel has finished.
+    // Layout: coolData | stiff | yMin | yInt | dtg
+    const size_t szCoolData = numParts*sizeof(clDerivsData);
+    const size_t szStiff = numParts*sizeof(STIFF);
+    const size_t szY = numParts*nv*sizeof(double);
+    const size_t szDtg = numParts*sizeof(double);
+    const size_t offStiff = stagingAlign(szCoolData);
+    const size_t offYMin = offStiff + stagingAlign(szStiff);
+    const size_t offYInt = offYMin + stagingAlign(szY);
+    const size_t offDtg = offYInt + stagingAlign(szY);
+    cudaChk(hostPoolMalloc(&h_staging, offDtg + szDtg, funcTag));
+
+    h_coolData = reinterpret_cast<clDerivsData *>(h_staging);
+    STIFF *h_stiff = reinterpret_cast<STIFF *>(h_staging + offStiff);
+    double *h_yMin = reinterpret_cast<double *>(h_staging + offYMin);
+    h_yInt = reinterpret_cast<double *>(h_staging + offYInt);
+    double *h_dtg = reinterpret_cast<double *>(h_staging + offDtg);
+
+    memcpy(h_coolData, coolData.data(), szCoolData);
+    memcpy(h_stiff, stiff.data(), szStiff);
+    memcpy(h_yMin, yMin.data(), szY);
+    memcpy(h_yInt, yInt.data(), szY);
+    memcpy(h_dtg, dtg.data(), szDtg);
+
+    cudaChk(cudaMemcpyAsync(d_CoolData, h_coolData, szCoolData, cudaMemcpyHostToDevice, stream));
+    cudaChk(cudaMemcpyAsync(d_Stiff, h_stiff, szStiff, cudaMemcpyHostToDevice, stream));
+    cudaChk(cudaMemcpyAsync(d_ymin, h_yMin, szY, cudaMemcpyHostToDevice, stream));
+    cudaChk(cudaMemcpyAsync(d_y, h_yInt, szY, cudaMemcpyHostToDevice, stream));
+    cudaChk(cudaMemcpyAsync(d_dtg, h_dtg, szDtg, cudaMemcpyHostToDevice, stream));
 
     double t = 0.0;
     PeODESolver(d_Stiff, d_y, d_dtg, t, numParts, stream);
 
-    cudaChk(cudaMemcpyAsync(yInt.data(), d_y, numParts*nv*sizeof(double), cudaMemcpyDeviceToHost, stream));
-    cudaChk(cudaMemcpyAsync(coolData.data(), d_CoolData, numParts*sizeof(clDerivsData), cudaMemcpyDeviceToHost, stream));
+    // Results land in h_staging; finishuDot() reads them via
+    // getCoolData() and getYInt() once the callback fires.
+    cudaChk(cudaMemcpyAsync(h_yInt, d_y, szY, cudaMemcpyDeviceToHost, stream));
+    cudaChk(cudaMemcpyAsync(h_coolData, d_CoolData, szCoolData, cudaMemcpyDeviceToHost, stream));
 
     finishCb = new CkCallback(CkIndex_PECool::finishIntegrateCb(), CkMyPe(), thisProxy);
     hapiAddCallback(stream, finishCb);
@@ -135,6 +170,11 @@ void PECool::reset() {
         cudaChk(gpuPoolFree(d_qs, stream, funcTag));
         cudaChk(gpuPoolFree(d_rtaus, stream, funcTag));
         cudaChk(gpuPoolFree(d_scrarray, stream, funcTag));
+
+        cudaChk(hostPoolFree(h_staging, funcTag));
+        h_staging = nullptr;
+        h_coolData = nullptr;
+        h_yInt = nullptr;
       }
       coolData.clear();
       stiff.clear();
