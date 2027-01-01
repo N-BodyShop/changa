@@ -192,7 +192,6 @@ void DataManager::notifyPresence(Tree::GenericTreeNode *root, TreePiece *tp) {
 
 /// \brief Clear registeredTreePieces on this node.
 void DataManager::clearRegisteredPieces(const CkCallback& cb) {
-    CkPrintf("Clear registeredTreePieces\n");
     registeredTreePieces.removeAll();
 #ifdef CUDA
     registeredPEs.clear();
