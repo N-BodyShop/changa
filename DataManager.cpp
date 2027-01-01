@@ -35,6 +35,17 @@ void DataManager::init() {
   oldNumChunks = 0;
   chunkRoots = NULL;
 #ifdef CUDA
+#ifdef CUDACOOL
+  numActiveGasParts = 0;
+  Cool_nv = COOL_NV;
+  // Set by coolDataToGPU(); ~DataManager frees them, so they must be
+  // null if that never runs (e.g. cooling off).
+  d_Cool = nullptr;
+  d_Rates_T = nullptr;
+  d_Uvspectrum = nullptr;
+  d_MetalCoolln = nullptr;
+  d_MetalHeatln = nullptr;
+#endif
   // Initialize host memory pool (per OS process)
   hostPoolInit();
 
@@ -452,6 +463,20 @@ void DataManager::clearRegisteredPieces(const CkCallback& cb) {
 #endif
     contribute(cb);
 }
+
+#ifdef CUDA
+#ifdef CUDACOOL
+/// @brief Count the number of active gas particles on this node
+/// @param cb Callback function to re-start the main thread
+void DataManager::setupuDot(const CkCallback& cb){
+   numActiveGasParts = 0;
+   for (int i = 0; i < registeredTreePieces.size(); i++) {
+        numActiveGasParts += registeredTreePieces[i].treePiece->getNumActiveGasParticles();
+   }
+   contribute(cb);
+}
+#endif
+#endif
 
 /// \brief Build a local tree inside the node.
 ///
