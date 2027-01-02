@@ -446,6 +446,26 @@ inline static void setBIconfig()
 #endif
 }
 
+#ifdef CUDA
+/** @brief Make this thread's current GPU the one ChaNGa uses.
+ *
+ *  GPUs are assigned to nodes in a round-robin fashion. This allows the
+ *  user to define one virtual node per device and utilize multiple GPUs
+ *  on a single node.
+ *
+ *  Call this before any CUDA work on a PE. Setting it at startup in an
+ *  initproc does not work: Charm++ runs initprocs before hapiInit(), which
+ *  sets its own device. And on every process but the first, Charm++
+ *  constructs all nodegroups (including DataManager) before any group, so
+ *  ProjectionsControl alone is too late for DataManager::init().
+ */
+inline void setChangaDevice() {
+    int numGpus;
+    cudaGetDeviceCount(&numGpus);
+    cudaSetDevice(CmiMyNode() % numGpus);
+}
+#endif
+
 /** @brief Control recording of Charm++ projections logs
  *
  *  The constructors for this class are also used to set default
@@ -455,13 +475,9 @@ class ProjectionsControl : public CBase_ProjectionsControl {
   public: 
   ProjectionsControl() {
 #ifdef CUDA
-    // GPUs are assigned to nodes in a round-robin fashion. This allows the user to define
-    // one virtual node per device and utilize multiple GPUs on a single node
-    // Because devices are assigned per-PE, this is a convenient place to call setDevice
-    // Note that this code has nothing to do with initializing projections
-    int numGpus;
-    cudaGetDeviceCount(&numGpus);
-    cudaSetDevice(CmiMyNode() % numGpus);
+    // Devices are assigned per-PE, so this is a convenient place to set
+    // the device on every PE. This has nothing to do with projections.
+    setChangaDevice();
 #endif
     setBIconfig();
     LBTurnCommOff();
@@ -473,13 +489,9 @@ class ProjectionsControl : public CBase_ProjectionsControl {
   } 
   ProjectionsControl(CkMigrateMessage *m) : CBase_ProjectionsControl(m) {
 #ifdef CUDA
-    // GPUs are assigned to nodes in a round-robin fashion. This allows the user to define
-    // one virtual node per device and utilize multiple GPUs on a single node
-    // Because devices are assigned per-PE, this is a convenient place to call setDevice
-    // Note that this code has nothing to do with initializing projections
-    int numGpus;
-    cudaGetDeviceCount(&numGpus);
-    cudaSetDevice(CmiMyNode() % numGpus);
+    // Devices are assigned per-PE, so this is a convenient place to set
+    // the device on every PE. This has nothing to do with projections.
+    setChangaDevice();
 #endif
     setBIconfig();
     LBTurnCommOff();
