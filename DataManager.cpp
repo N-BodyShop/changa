@@ -35,6 +35,10 @@ void DataManager::init() {
   oldNumChunks = 0;
   chunkRoots = NULL;
 #ifdef CUDA
+  // This nodegroup can be constructed before ProjectionsControl sets the
+  // device, and gpuPoolInit() configures the current device's pool.
+  setChangaDevice();
+
   // Initialize host memory pool (per OS process)
   hostPoolInit();
 
